@@ -829,7 +829,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var parameters = JsonSerializer.SerializeToElement(
             normalizedRequest,
             RuntimeJsonContext.Default.NewSessionRunRequest);
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             MessageTypes.NewSessionRun,
             parameters,
             cancellationToken).ConfigureAwait(false);
@@ -858,7 +858,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var parameters = JsonSerializer.SerializeToElement(
             normalizedRequest,
             RuntimeJsonContext.Default.ExistingSessionRunRequest);
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             MessageTypes.ExistingSessionRun,
             parameters,
             cancellationToken).ConfigureAwait(false);
@@ -988,7 +988,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var parameters = JsonSerializer.SerializeToElement(
             new EventAcknowledgeParameters(lastConfirmedGsn),
             RuntimeJsonContext.Default.EventAcknowledgeParameters);
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             "events.acknowledge",
             parameters,
             cancellationToken).ConfigureAwait(false);
@@ -1006,7 +1006,7 @@ public sealed class RuntimeClient : IRuntimeClient
             throw new InvalidOperationException("The Runtime client is not connected.");
         }
 
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             MessageTypes.RuntimeShutdown,
             parameters: null,
             cancellationToken).ConfigureAwait(false);
@@ -1038,7 +1038,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var runIdElement = System.Text.Json.JsonSerializer.SerializeToElement(
             new RunCancelParameters(runId, reason),
             RuntimeJsonContext.Default.RunCancelParameters);
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             MessageTypes.RunCancel,
             runIdElement,
             cancellationToken).ConfigureAwait(false);
@@ -1062,7 +1062,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var parameters = JsonSerializer.SerializeToElement(
             new RunQueryParameters(runId),
             RuntimeJsonContext.Default.RunQueryParameters);
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             MessageTypes.RunQuery,
             parameters,
             cancellationToken).ConfigureAwait(false);
@@ -1289,6 +1289,38 @@ public sealed class RuntimeClient : IRuntimeClient
             cancellationToken).ConfigureAwait(false);
     }
 
+    private async ValueTask<JsonRpcResponse> SendControlRpcAsync(
+        string method,
+        JsonElement? parameters,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfTerminalFailure();
+        var controlChannel = _controlChannel;
+        if (controlChannel is null
+            || (State != RuntimeClientState.Connected && State != RuntimeClientState.Initializing))
+        {
+            throw new InvalidOperationException("The Runtime client is not connected.");
+        }
+
+        try
+        {
+            return await controlChannel.SendRequestAsync(method, parameters, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
+        {
+            await FailClientAsync(ex).ConfigureAwait(false);
+            throw new RuntimeClientConnectionException(
+                "The Runtime connection closed while sending '" + method + "'.",
+                ex)
+            {
+                IsRetryable = true
+            };
+        }
+    }
     private async ValueTask<TResult> SendControlRequestAsync<TParameters, TResult>(
         string method,
         TParameters parameters,
@@ -1310,7 +1342,7 @@ public sealed class RuntimeClient : IRuntimeClient
         JsonRpcResponse response;
         try
         {
-            response = await controlChannel.SendRequestAsync(
+            response = await SendControlRpcAsync(
                 method,
                 parameterElement,
                 cancellationToken).ConfigureAwait(false);
@@ -1354,7 +1386,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var payload = JsonSerializer.SerializeToElement(
             parameters,
             RuntimeJsonContext.Default.CredentialsUpdateParameters);
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             MessageTypes.CredentialsUpdate,
             payload,
             cancellationToken).ConfigureAwait(false);
@@ -1381,7 +1413,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var payload = JsonSerializer.SerializeToElement(
             parameters,
             RuntimeJsonContext.Default.ProvidersUpsertParameters);
-        var response = await _controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             MessageTypes.ProvidersUpsert,
             payload,
             cancellationToken).ConfigureAwait(false);
@@ -1397,9 +1429,10 @@ public sealed class RuntimeClient : IRuntimeClient
             throw new InvalidOperationException("The Runtime client is not connected.");
         }
 
-        var response = await controlChannel.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             "heartbeat",
-            ct: cancellationToken).ConfigureAwait(false);
+            parameters: null,
+            cancellationToken).ConfigureAwait(false);
         ThrowIfError(response);
     }
 
@@ -1922,7 +1955,7 @@ public sealed class RuntimeClient : IRuntimeClient
         var parameters = JsonSerializer.SerializeToElement(
             request,
             RuntimeJsonContext.Default.InitializeRequest);
-        var response = await _controlChannel!.SendRequestAsync(
+        var response = await SendControlRpcAsync(
             "initialize",
             parameters,
             cancellationToken).ConfigureAwait(false);
