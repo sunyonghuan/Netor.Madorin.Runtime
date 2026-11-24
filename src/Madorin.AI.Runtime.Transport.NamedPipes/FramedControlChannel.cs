@@ -382,6 +382,11 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
                 await _transport!.SendFrameAsync(frame, ct).ConfigureAwait(false);
             }
         }
+        catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
+        {
+            FailChannel(ex);
+            throw;
+        }
         finally
         {
             _writeGate.Release();

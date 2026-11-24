@@ -40,6 +40,7 @@ public sealed class RuntimeClient : IRuntimeClient
     private RuntimeCapabilities? _negotiatedCapabilities;
     private bool _forceOwnedProcessShutdown;
     private Exception? _terminalFailure;
+    private long _controlGeneration;
     private int _disposed;
     private readonly TaskCompletionSource<object?> _completion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -598,6 +599,8 @@ public sealed class RuntimeClient : IRuntimeClient
                 "host-control",
                 "runtime-control");
             _controlChannel = new FramedControlChannel(_authenticatedControl);
+            var controlGeneration = Interlocked.Increment(ref _controlGeneration);
+            _ = ObserveControlChannelAsync(_controlChannel, controlGeneration);
             if (_hostCallbackDispatcher is not null)
             {
                 _controlChannel.SetRequestHandler(_hostCallbackDispatcher.HandleAsync);
@@ -1318,7 +1321,7 @@ public sealed class RuntimeClient : IRuntimeClient
         }
         catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
         {
-            ThrowIfTerminalFailure();
+            await FailClientAsync(ex).ConfigureAwait(false);
             throw new RuntimeClientConnectionException(
                 $"The Runtime connection closed while sending '{method}'.",
                 ex)
@@ -1537,6 +1540,33 @@ public sealed class RuntimeClient : IRuntimeClient
                     IsRetryable = false
                 }).ConfigureAwait(false);
         }
+    }
+
+    private async Task ObserveControlChannelAsync(FramedControlChannel channel, long generation)
+    {
+        Exception? error = null;
+        try
+        {
+            await channel.Completion.ConfigureAwait(false);
+            error = channel.TerminalError;
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0
+            || generation != Interlocked.Read(ref _controlGeneration))
+        {
+            return;
+        }
+
+        if (error is null)
+        {
+            return;
+        }
+
+        await FailClientAsync(error).ConfigureAwait(false);
     }
 
     private async Task FailClientAsync(Exception failure)
@@ -1777,6 +1807,7 @@ public sealed class RuntimeClient : IRuntimeClient
 
     private async ValueTask DisposeTransportAsync()
     {
+        Interlocked.Increment(ref _controlGeneration);
         if (_eventChannel is not null)
         {
             await _eventChannel.DisposeAsync().ConfigureAwait(false);
