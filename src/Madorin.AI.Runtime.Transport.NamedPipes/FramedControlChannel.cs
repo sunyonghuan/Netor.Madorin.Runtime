@@ -45,6 +45,10 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
 
     public Task Completion => _receivePump;
 
+    public Exception? TerminalError => Volatile.Read(ref _terminalError);
+
+    public bool IsCompleted => _receivePump.IsCompleted;
+
     public void SetRequestHandler(
         Func<JsonRpcRequest, CancellationToken, ValueTask<JsonRpcResponse>> handler)
     {
@@ -263,6 +267,10 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         finally
         {
             terminalError ??= Volatile.Read(ref _terminalError);
+            if (terminalError is not null)
+            {
+                Interlocked.CompareExchange(ref _terminalError, terminalError, null);
+            }
             CompletePending(terminalError ?? new OperationCanceledException(ct));
             Volatile.Read(ref _pendingBlobResponse)?.TrySetException(
                 terminalError ?? new OperationCanceledException(ct));

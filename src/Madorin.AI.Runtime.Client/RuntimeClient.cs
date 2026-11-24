@@ -1686,18 +1686,8 @@ public sealed class RuntimeClient : IRuntimeClient
                 or TimeoutException)
             {
                 ConsecutiveFailures++;
-                try
-                {
-                    await ReconnectAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception reconnectError) when (reconnectError is not OperationCanceledException)
-                {
-                    await FailClientAsync(reconnectError).ConfigureAwait(false);
-                }
+                await FailClientAsync(ex).ConfigureAwait(false);
+                break;
             }
         }
     }
