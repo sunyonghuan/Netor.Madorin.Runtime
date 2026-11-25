@@ -19,7 +19,7 @@
 | 4 | 智谱 CogView/CogVideoX | `04-zhipu-cogview-cogvideox.md` | 源码和记录已落盘；未测试，待统一测试 |
 | 5 | 快手可灵 / 可图 | `05-kling-image-video.md` | 源码和记录已落盘；未测试，待统一测试 |
 | 6 | 阿里云百炼万相 2.7 视频 | `06-aliyun-wan-video.md` | 源码和记录已落盘；未测试，待统一测试 |
-| 7 | MiniMax 等视频协议 | 待建立 | 未开始 |
+| 7 起 | 腾讯、百度、MiniMax、Stability AI、阶跃星辰、Vidu、Replicate、PixVerse、昆仑万维、商汤、美图、潞晨科技 | 各厂商记录待建立；范围见[待接入厂商与端点计划](../执行/待接入厂商与端点计划.md) | 待逐家核对现行图片、视频端点及开放状态，尚未实施。 |
 
 ## 统一测试门禁
 
