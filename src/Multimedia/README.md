@@ -98,7 +98,7 @@ skills/<skill_name>/
 | --- | --- |
 | 技能包 | 必须同时包含 `SKILL.md`、至少一份 `references/` 引用文档、至少一个 `scripts/` 脚本和 CLI；不接受仅发布二进制。 |
 | CLI 文件 | `dotnet publish` 的运行文件全部放在 `runtime/<RID>/`；不能散落在技能根目录或脚本目录。 |
-| 执行脚本 | 默认提供 invoke.ps1、invoke.sh，定位 runtime/RID 中 CLI，透传 argv、stdin/stdout/stderr 和退出码，保持取消通道；Windows 参数与退出码、Bash 语法已有定向验证，其他平台待实机验证。 |
+| 执行脚本 | `invoke.ps1`、`invoke.sh` 由发布脚本生成，不得在 `skill/scripts/` 中手写；预检发现同名源文件即失败。生成结果定位 runtime/RID 中 CLI，透传 argv、stdin/stdout/stderr 和退出码，保持取消通道；Windows 参数与退出码、Bash 语法已有定向验证，其他平台待实机验证。 |
 | 最终位置 | 仅发布到仓库根 `skills/<skill_name>/`，不覆盖其他技能；同名非本流程管理的技能包拒绝覆盖。 |
 | 多平台 | 按 RID 分目录；发布记录包含技能版本、契约版本、完整 Git 修订、共享文件 SHA-256 和实际 RID。同版本全部一致才保留其他 RID，记录缺失或不符则拒绝；升级版本仅收齐本次选择的 RID，不继承旧二进制。 |
 | Native AOT | 以 Release、self-contained、Native AOT 发布；使用仓库 `PublishAotCross.Tools` 工具链。RID 按目标平台选择，实际交叉编译能力取决于 .NET SDK、C/C++/原生工具链和项目依赖，不受支持的目标必须在替代平台上构建。 |
