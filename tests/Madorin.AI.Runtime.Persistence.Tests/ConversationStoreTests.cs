@@ -12,6 +12,76 @@ public sealed class ConversationStoreTests
     public TestContext TestContext { get; set; }
 
     [TestMethod]
+    public async Task SummaryTail_RequiresKnownRevisionStoreAndIntactPrefix()
+    {
+        const string session = "verified-summary";
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            var ct = TestContext.CancellationToken;
+            var store = new ConversationStore(root);
+            var record = await store.AppendMessageAsync(session, CreateDraft("covered"), ct);
+            var source = await store.ReadCompactionSourceAsync(session, ct);
+            var cache = new ConversationCompactCacheV1(ConversationCompactCacheV1.CurrentSchema, session,
+                source.HistorySha256, "summary", "provider", "model", null, 1, 1, 12, 3, "estimated",
+                [new ConversationCompactMessageV1("assistant", record.Content)], DateTimeOffset.UtcNow,
+                CoveredThroughSequence: 1, PrefixHistorySha256: source.PrefixHistoryHashes![1],
+                ProjectionRevision: "first", SummaryValidated: true);
+            await store.WriteCompactCacheAsync(session, cache, ct);
+            Assert.IsNotNull(await store.TryReadSummaryTailAsync(session, cache, ct));
+            Assert.IsNull(await new ConversationStore(root).TryReadSummaryTailAsync(session, cache, ct));
+            Assert.IsNull(await store.TryReadSummaryTailAsync(session, cache with { ProjectionRevision = "replacement" }, ct));
+            var path = Path.Combine(root, "messages", session + ".jsonl");
+            var header = (await File.ReadAllLinesAsync(path, ct))[0];
+            await File.WriteAllLinesAsync(path, [header], ct);
+            Assert.IsNull(await store.TryReadSummaryTailAsync(session, cache, ct));
+            var truncated = await store.ReadCompactionSourceAsync(session, cache, ct);
+            Assert.AreEqual("summary-prefix-changed", CompactionCacheKeyFactory.ValidateSummaryPrefix(cache, truncated));
+            Assert.IsNull(await store.TryReadSummaryTailAsync(session, cache, ct));
+        }
+        finally
+        {
+            DeleteTemporaryDirectory(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task ToolRepair_UsesTailOnlyUntilExternalAppendOrTruncation()
+    {
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            const string session = "repair-tail";
+            var store = new ConversationStore(root);
+            var ct = TestContext.CancellationToken;
+            var path = Path.Combine(root, "messages", session + ".jsonl");
+            var seen = new List<long[]>();
+            Task Inspect() => store.FindOutstandingToolCallsAsync<int>(session, batch =>
+            {
+                seen.Add(batch.Select(r => r.Sequence).ToArray());
+                return [];
+            }, ct);
+            await store.AppendMessageAsync(session, CreateDraft("one"), ct);
+            var prefix = await File.ReadAllBytesAsync(path, ct);
+            await Inspect();
+            await store.AppendMessageAsync(session, CreateDraft("two"), ct);
+            await Inspect();
+            CollectionAssert.AreEqual(new long[] { 2 }, seen[^1]);
+            await new ConversationStore(root).AppendMessageAsync(session, CreateDraft("external"), ct);
+            await Inspect();
+            CollectionAssert.AreEqual(new long[] { 1, 2, 3 }, seen[^1]);
+            await File.WriteAllBytesAsync(path, prefix, ct);
+            await Inspect();
+            CollectionAssert.AreEqual(new long[] { 1 }, seen[^1]);
+            Assert.AreEqual(2L, (await store.AppendMessageAsync(session, CreateDraft("after truncate"), ct)).Sequence);
+        }
+        finally
+        {
+            DeleteTemporaryDirectory(root);
+        }
+    }
+
+    [TestMethod]
     public async Task AppendMessageAsync_PersistsChineseTextWithoutUnicodeEscapes()
     {
         var dataDirectory = CreateTemporaryDirectory();

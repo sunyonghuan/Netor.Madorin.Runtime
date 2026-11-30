@@ -365,8 +365,6 @@ public sealed class ExpertModeOrchestrator(
                 ct).ConfigureAwait(false);
         }
 
-        var source = await _store.ReadCompactionSourceAsync(sessionId, ct).ConfigureAwait(false);
-        var history = source.Records;
         var contextPolicy = expert.ContextPolicy ?? new ExpertContextPolicy();
         var model = _provider.Models.FirstOrDefault(candidate =>
             string.Equals(candidate.Id, modelId, StringComparison.Ordinal)
@@ -425,21 +423,14 @@ public sealed class ExpertModeOrchestrator(
         }
         var contextPolicyHash = CompactionCacheKeyFactory.ComputeContextPolicyHash(contextPolicy);
         var agentPromptHash = ComputePromptHash(baseSystemPrompt);
-        var cachedProjection = SummaryProjectionResolver.Resolve(source,
-            await _store.ReadCompactCacheAsync(sessionId, ct).ConfigureAwait(false),
-            agentPromptHash, request.Selection.ToolCatalogVersion);
-        var projectionCacheHit = cachedProjection.IsApplied;
-        var projectionCacheMissReason = cachedProjection.CacheMissReason;
-        ContextProjectionBuilder.Result? projection = null;
-        if (cachedProjection.IsApplied)
+        async Task<ContextProjectionBuilder.Result> ProjectSummaryAsync(RuntimeProviderMessage summary,
+            IReadOnlyList<ConversationRecordV1> uncoveredRecords, int coveredCount)
         {
-            // 重新应用 TailMessageCount，只保留摘要 + 最近的消息
             var rawTailSize = contextPolicy.TailMessageCount ?? 8;
-            var uncoveredRecords = history.Where(r => r.Sequence > cachedProjection.Cache!.CoveredThroughSequence).ToArray();
 
             // 从未覆盖的历史中，保留最近的 rawTailSize 条（保持工具调用的原子性）
             RuntimeProviderMessage[] tailMessages;
-            if (rawTailSize == 0 || uncoveredRecords.Length <= rawTailSize)
+            if (rawTailSize == 0 || uncoveredRecords.Count <= rawTailSize)
             {
                 tailMessages = uncoveredRecords.Select(SummaryProjectionResolver.ToMessage).ToArray();
             }
@@ -450,13 +441,12 @@ public sealed class ExpertModeOrchestrator(
 
             // 构建最终消息：[摘要] + [保留的尾部]
             var finalMessages = new RuntimeProviderMessage[1 + tailMessages.Length];
-            finalMessages[0] = cachedProjection.Messages[0];  // 摘要消息
+            finalMessages[0] = summary;
             Array.Copy(tailMessages, 0, finalMessages, 1, tailMessages.Length);
 
             var estimate = await EstimateProjectionAsync(finalMessages, ct).ConfigureAwait(false);
-            var droppedCount = history.Count(record => record.Sequence <= cachedProjection.Cache!.CoveredThroughSequence)
-                + Math.Max(0, uncoveredRecords.Length - tailMessages.Length);
-            projection = new ContextProjectionBuilder.Result(
+            var droppedCount = coveredCount + Math.Max(0, uncoveredRecords.Count - tailMessages.Length);
+            return new ContextProjectionBuilder.Result(
                 finalMessages,
                 "Summary",
                 droppedCount,
@@ -466,12 +456,45 @@ public sealed class ExpertModeOrchestrator(
                 usedFallbackEstimate ? "runtime.utf8-bytes/4" : $"provider.{estimate.Accuracy.ToString().ToLowerInvariant()}");
         }
 
-        projection ??= await ContextProjectionBuilder.BuildAsync(
-                history,
-                tokenLimit,
-                EstimateProjectionAsync,
-                ct)
-            .ConfigureAwait(false);
+        var compactionThreshold = contextPolicy.TriggerMessageCount is > 0
+            ? contextPolicy.TriggerMessageCount.Value : ExpertContextPolicy.DefaultTriggerMessageCount;
+        var cache = await _store.ReadCompactCacheAsync(sessionId, ct).ConfigureAwait(false);
+        ConversationCompactionSource? fullSource = null;
+        SummaryProjectionResolver.Resolution? fullResolution = null;
+        ContextProjectionBuilder.Result? projection = null;
+        var historyMessageCount = 0;
+        // The summary describes the verified history prefix. Estimate its projection with this turn's prompt and tools.
+        if (cache is not null
+            && await _store.TryReadSummaryTailAsync(sessionId, cache, ct).ConfigureAwait(false) is { } tail
+            && (!useSummaryStrategy || tail.Count < compactionThreshold)
+            && SummaryProjectionResolver.TryDecodeSummary(cache) is { } summary)
+        {
+            historyMessageCount = tail.Count;
+            projection = await ProjectSummaryAsync(summary, tail, checked((int)cache.CoveredThroughSequence)).ConfigureAwait(false);
+            if (projection.EstimatedTokens > tokenLimit)
+            {
+                projection = null;
+            }
+        }
+
+        if (projection is null)
+        {
+            fullSource = await _store.ReadCompactionSourceAsync(sessionId, cache, ct).ConfigureAwait(false);
+            fullResolution = SummaryProjectionResolver.Resolve(fullSource, cache, agentPromptHash, request.Selection.ToolCatalogVersion);
+            if (fullResolution.Cache is { } verified)
+            {
+                var uncovered = fullSource.Records.Where(r => r.Sequence > verified.CoveredThroughSequence).ToArray();
+                historyMessageCount = uncovered.Length;
+                projection = await ProjectSummaryAsync(fullResolution.Messages[0], uncovered, fullSource.Records.Count - uncovered.Length).ConfigureAwait(false);
+            }
+            else
+            {
+                historyMessageCount = fullSource.Records.Count;
+                projection = await ContextProjectionBuilder.BuildAsync(fullSource.Records, tokenLimit, EstimateProjectionAsync, ct).ConfigureAwait(false);
+            }
+        }
+        var projectionCacheHit = fullResolution?.IsApplied ?? true;
+        var projectionCacheMissReason = fullResolution?.CacheMissReason;
         if (usedFallbackEstimate)
         {
             projection = projection with { EstimateSource = "runtime.utf8-bytes/4" };
@@ -482,12 +505,6 @@ public sealed class ExpertModeOrchestrator(
         // 2. 尚无摘要，Summary 策略下投影已被裁剪
         // 3. Summary 策略下，尚未覆盖的消息数达到触发条数（未配置时默认 30）
         // 计数使用累计历史，不用本轮新增条数。已有摘要时只计未覆盖消息，避免每轮重复压缩。
-        var historyMessageCount = projectionCacheHit && cachedProjection.Cache is { } coveredCache
-            ? history.Count(record => record.Sequence > coveredCache.CoveredThroughSequence)
-            : history.Count;
-        var compactionThreshold = contextPolicy.TriggerMessageCount is > 0
-            ? contextPolicy.TriggerMessageCount.Value
-            : ExpertContextPolicy.DefaultTriggerMessageCount;
         var overTokenBudget = projectionCacheHit && projection.EstimatedTokens > tokenLimit;
         var projectionAdjusted = !projectionCacheHit && useSummaryStrategy && projection.IsAdjusted;
         var overMessageThreshold = useSummaryStrategy && historyMessageCount >= compactionThreshold;
@@ -496,6 +513,9 @@ public sealed class ExpertModeOrchestrator(
 
         if (shouldCompact)
         {
+            var source = fullSource ?? throw new InvalidOperationException("Compaction requires canonical history.");
+            var cachedProjection = fullResolution!;
+            var history = source.Records;
             try
             {
                 // 仅在确需压缩时校验摘要模型，避免无效摘要选型阻断普通对话。
@@ -2620,7 +2640,23 @@ public sealed class ExpertModeOrchestrator(
         string invocationId,
         string agentId)
     {
-        var records = await _store.ReadAllAsync(sessionId, CancellationToken.None).ConfigureAwait(false);
+        var missing = await _store.FindOutstandingToolCallsAsync(sessionId, FindOutstandingCalls).ConfigureAwait(false);
+        foreach (var (call, callAgentId, callInvocationId) in missing)
+        {
+            await AppendContentAsync(
+                sessionId,
+                string.IsNullOrWhiteSpace(callInvocationId) ? invocationId : callInvocationId,
+                string.IsNullOrWhiteSpace(callAgentId) ? agentId : callAgentId,
+                RuntimeProviderRoles.Tool,
+                [CreateInterruptedToolResult(call, "Tool execution was interrupted before a result was recorded.")],
+                DateTimeOffset.UtcNow,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    private static IReadOnlyList<(ToolCallContentBlock Call, string AgentId, string InvocationId)> FindOutstandingCalls(
+        IReadOnlyList<ConversationRecordV1> records)
+    {
         var answered = new HashSet<string>(StringComparer.Ordinal);
         var pending = new List<(ToolCallContentBlock Call, string AgentId, string InvocationId)>();
         foreach (var record in records)
@@ -2654,22 +2690,7 @@ public sealed class ExpertModeOrchestrator(
             }
         }
 
-        foreach (var (call, callAgentId, callInvocationId) in pending)
-        {
-            if (!answered.Add(call.CallId))
-            {
-                continue;
-            }
-
-            await AppendContentAsync(
-                sessionId,
-                string.IsNullOrWhiteSpace(callInvocationId) ? invocationId : callInvocationId,
-                string.IsNullOrWhiteSpace(callAgentId) ? agentId : callAgentId,
-                RuntimeProviderRoles.Tool,
-                [CreateInterruptedToolResult(call, "Tool execution was interrupted before a result was recorded.")],
-                DateTimeOffset.UtcNow,
-                CancellationToken.None).ConfigureAwait(false);
-        }
+        return pending.Where(item => answered.Add(item.Call.CallId)).ToArray();
     }
 
     private async Task AppendMissingToolResultsAsync(

@@ -41,6 +41,7 @@ internal sealed class RuntimeExecutionCore(
     private readonly AgentContextComposer _agentContextComposer = agentContextComposer
         ?? throw new ArgumentNullException(nameof(agentContextComposer));
     private readonly string _dataDirectory = Path.GetFullPath(dataDirectory);
+    private readonly ConversationStore _conversationStore = new(dataDirectory);
     private readonly string _databaseConnectionString = databaseConnectionString;
     private readonly MemoryFileService _memoryFiles = memoryFiles
         ?? throw new ArgumentNullException(nameof(memoryFiles));
@@ -144,7 +145,7 @@ internal sealed class RuntimeExecutionCore(
                     reverseExecutor.RequestApprovalAsync));
         // 并行子 Agent 作业池（无定时）：Run 作用域，Expert 绑定 Worker 后可 create/wait/result 回收。
         await using var agentJobCoordinator = new AgentJobCoordinator();
-        var conversationStore = new ConversationStore(_dataDirectory);
+        var conversationStore = _conversationStore;
         var executors = new List<IToolExecutor>
         {
             new BuiltinFsToolExecutor(_memoryFiles.WorkspaceMutationLock, _resultBlobStore),
@@ -251,7 +252,7 @@ internal sealed class RuntimeExecutionCore(
         {
             RuntimeMode.Expert => new ExpertModeOrchestrator(
                 provider,
-                new ConversationStore(_dataDirectory),
+                conversationStore,
                 repository,
                 outbox,
                 _workspaceRoot,

@@ -11,5 +11,6 @@ public enum ConversationStoreFailurePoint
     BeforeIndexWrite,
     AfterIndexWrite,
     BeforeDeletionArtifactsMove,
-    AfterDeletionArtifactsMove
+    AfterDeletionArtifactsMove,
+    BeforeCanonicalScan
 }

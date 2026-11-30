@@ -445,6 +445,74 @@ public sealed class ExpertOrchestrationRegressionTests
     }
 
     [TestMethod]
+    public async Task Summary_WarmContinuationMatchesReopenedRequestWithoutScanningHistory()
+    {
+        await using var warm = await Fixture.CreateAsync();
+        await using var cold = await Fixture.CreateAsync();
+        foreach (var fixture in new[] { warm, cold })
+        {
+            await fixture.RunWithSummaryAsync("child", "child-model", required: true, oversized: true);
+        }
+        var before = warm.ScanCount;
+        await warm.ContinueSummarySessionAsync("same input", reuseStore: true);
+        await cold.ContinueSummarySessionAsync("same input");
+        Assert.AreEqual(before, warm.ScanCount, "Neither tool repair nor summary projection should scan the canonical prefix.");
+        // The leading system instructions contain the fixture-specific workspace path.
+        static string[] Messages(Fixture fixture) => fixture.Primary.Requests.Last().Messages.Skip(1).Select(m =>
+            m.Role + JsonSerializer.Serialize(m.Content, RuntimeJsonContext.Default.ContentBlockArray)).ToArray();
+        CollectionAssert.AreEqual(Messages(cold), Messages(warm));
+    }
+
+    [TestMethod]
+    public async Task Summary_ChangedPromptAndCatalogMatchColdProjectionForTwoWarmTurns()
+    {
+        var oldTool = new ToolDescriptor("previous", "test", "Previous", "V1 only", "{}");
+        var currentTool = new ToolDescriptor("current", "test", "Current", "V2 only", "{}");
+        var oldCatalog = new ToolCatalogSnapshot("0", "0", [oldTool, currentTool]);
+        var currentCatalog = new ToolCatalogSnapshot("v2", "v2", [currentTool]);
+        await using var warm = await Fixture.CreateAsync(withTools: true, initialCatalog: oldCatalog);
+        await using var cold = await Fixture.CreateAsync(withTools: true, initialCatalog: oldCatalog);
+        foreach (var fixture in new[] { warm, cold })
+        {
+            await fixture.RunWithSummaryAsync("child", "child-model", required: true, oversized: true);
+            Assert.IsTrue(fixture.Primary.Requests.Last().Tools!.Any(tool => tool.ToolId == oldTool.ToolId));
+        }
+        var scans = warm.ScanCount;
+        const string prompt = "Use the revised instructions.";
+        foreach (var input in new[] { "first follow-up", "second follow-up" })
+        {
+            await warm.ContinueSummarySessionAsync(input, reuseStore: true, prompt: prompt, catalog: currentCatalog);
+            await cold.ContinueSummarySessionAsync(input, prompt: prompt, catalog: currentCatalog);
+            Assert.AreEqual(scans, warm.ScanCount);
+            foreach (var fixture in new[] { warm, cold })
+            {
+                var request = fixture.Primary.Requests.Last();
+                Assert.HasCount(1, request.Tools!);
+                Assert.AreEqual(currentTool.ToolId, request.Tools![0].ToolId);
+                StringAssert.Contains(((TextContentBlock)request.Messages[0].Content[0]).Text, prompt);
+            }
+            static string[] Messages(Fixture fixture) => fixture.Primary.Requests.Last().Messages.Select(m =>
+                m.Role + JsonSerializer.Serialize(m.Content, RuntimeJsonContext.Default.ContentBlockArray)
+                    .Replace(Path.GetFileName(fixture.Root), "<workspace>", StringComparison.Ordinal)).ToArray();
+            CollectionAssert.AreEqual(Messages(cold), Messages(warm));
+        }
+    }
+
+    [TestMethod]
+    public async Task Summary_ChangedPromptOverBudgetFallsBackWithoutSendingMainRequest()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.RunWithSummaryAsync("child", "child-model", required: true, oversized: true);
+        var before = await fixture.ReadSummaryCacheAsync();
+        var scans = fixture.ScanCount;
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ContinueSummarySessionAsync("short", "primary-model",
+            reuseStore: true, prompt: new string('y', 24_000)));
+        Assert.IsGreaterThan(scans, fixture.ScanCount);
+        Assert.HasCount(1, fixture.Primary.Requests.Where(r => r.AgentId != "session-compactor").ToArray());
+        Assert.AreEqual(before!.ProjectionRevision, (await fixture.ReadSummaryCacheAsync())!.ProjectionRevision);
+    }
+
+    [TestMethod]
     public async Task Summary_OversizedCurrentInputDoesNotDiscardItOrReplaceExistingProjection()
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -478,8 +546,10 @@ public sealed class ExpertOrchestrationRegressionTests
         private ToolGateway? _gateway;
         private SqliteToolIntentRepository? _intents;
         private string? _summarySessionId;
+        private ConversationStore _store = null!;
+        public int ScanCount { get; private set; }
 
-        public static async Task<Fixture> CreateAsync(bool withTools = false)
+        public static async Task<Fixture> CreateAsync(bool withTools = false, ToolCatalogSnapshot? initialCatalog = null)
         {
             var fixture = new Fixture();
             Directory.CreateDirectory(fixture.Root);
@@ -496,10 +566,22 @@ public sealed class ExpertOrchestrationRegressionTests
                     new ToolAuthorizationService(fixture._intents, RuntimeToolPolicy.CreateRestricted(fixture.Root)),
                     [], fixture._intents, fixture._outbox);
             }
+            fixture._store = new ConversationStore(fixture.Root, new ConversationStoreOptions
+            {
+                FailureInjector = (point, _) =>
+                {
+                    if (point == ConversationStoreFailurePoint.BeforeCanonicalScan)
+                    {
+                        fixture.ScanCount++;
+                    }
+                    return ValueTask.CompletedTask;
+                }
+            });
             fixture.Orchestrator = new ExpertModeOrchestrator(fixture.Primary,
-                new ConversationStore(fixture.Root), new SqliteSessionRepository(fixture._connection),
+                fixture._store, new SqliteSessionRepository(fixture._connection),
                 fixture._outbox, fixture.Root, toolGateway: fixture._gateway,
-                liveCatalogProvider: catalog is null ? null : catalog.CaptureSnapshot,
+                toolCatalogSnapshot: initialCatalog,
+                liveCatalogProvider: initialCatalog is not null || catalog is null ? null : catalog.CaptureSnapshot,
                 agentJobCoordinator: fixture.Jobs,
                 providerResolver: id => id == "child" ? fixture.Child : throw new InvalidOperationException(id));
             return fixture;
@@ -573,18 +655,20 @@ public sealed class ExpertOrchestrationRegressionTests
             return events;
         }
 
-        public async Task ContinueSummarySessionAsync(string text, string modelId = "replacement-model")
+        public async Task ContinueSummarySessionAsync(string text, string modelId = "replacement-model", bool reuseStore = false,
+            string? prompt = null, ToolCatalogSnapshot? catalog = null)
         {
             var repository = new SqliteSessionRepository(_connection);
             var sessionId = _summarySessionId!;
             var runId = await repository.CreateRunAsync(sessionId, Guid.NewGuid().ToString("N"), TimeSpan.FromHours(1));
             await repository.TransitionRunStatusAsync(runId, RunStatus.Accepted, RunStatus.Preparing);
             await repository.TransitionRunStatusAsync(runId, RunStatus.Preparing, RunStatus.Running);
-            var reopened = new ExpertModeOrchestrator(Primary, new ConversationStore(Root), repository,
-                _outbox, Root, agentJobCoordinator: Jobs);
-            var options = Options with { ContextPolicy = new ExpertContextPolicy(MaxTokens: 2000, TailMessageCount: 1) };
+            var reopened = new ExpertModeOrchestrator(Primary, reuseStore ? _store : new ConversationStore(Root), repository,
+                _outbox, Root, toolGateway: _gateway, toolCatalogSnapshot: catalog, agentJobCoordinator: Jobs);
+            var options = Options with { Agent = Options.Agent with { SystemPrompt = prompt ?? Options.Agent.SystemPrompt },
+                ContextPolicy = new ExpertContextPolicy(MaxTokens: 2000, TailMessageCount: 1) };
             var request = new NewSessionRunRequest("s", "r", RuntimeMode.Expert,
-                new NextTurnSelection(1, RuntimeMode.Expert, new("primary", modelId), options),
+                new NextTurnSelection(1, RuntimeMode.Expert, new("primary", modelId), options, ToolCatalogVersion: catalog?.EffectiveVersion ?? "0"),
                 [new TextContentBlock(text)]);
             await foreach (var _ in reopened.RunAsync(runId, sessionId, request, "runtime"))
             {

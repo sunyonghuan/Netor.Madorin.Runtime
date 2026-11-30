@@ -211,17 +211,91 @@ public sealed class ConversationStore
         await state.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await RepairCoreAsync(sessionId, path, ct).ConfigureAwait(false);
-            var scan = await ScanAsync(sessionId, path, ct).ConfigureAwait(false);
-            state.LastSequence = scan.LastSequence;
-            state.IsInitialized = true;
-            await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
+            var scan = await ReadCanonicalAsync(sessionId, path, state, ct).ConfigureAwait(false);
             var records = scan.Records.Select(static item => item.Record).ToArray();
             return await ApplyReadOptionsAsync(records, options, ct).ConfigureAwait(false);
         }
         finally
         {
             state.Gate.Release();
+        }
+    }
+
+    // Only advance over a batch proved to have no outstanding calls. If a suffix looks
+    // incomplete, an older result may already answer the same call id: check the full log.
+    public async Task<IReadOnlyList<T>> FindOutstandingToolCallsAsync<T>(string sessionId,
+        Func<IReadOnlyList<ConversationRecordV1>, IReadOnlyList<T>> findOutstanding, CancellationToken ct = default)
+    {
+        var path = GetSessionPath(sessionId);
+        var state = GetSessionState(sessionId);
+        await state.Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (state.CheckedThrough is { } cursor && await TryReadTailAsync(sessionId, path, state, cursor, ct)
+                    .ConfigureAwait(false) is { } tail && findOutstanding(tail).Count == 0)
+            {
+                state.CheckedThrough = state.LastSequence;
+                return [];
+            }
+
+            var scan = await ReadCanonicalAsync(sessionId, path, state, ct).ConfigureAwait(false);
+            var missing = findOutstanding(scan.Records.Select(item => item.Record).ToArray());
+            state.CheckedThrough = missing.Count == 0 ? state.LastSequence : null;
+            return missing;
+        }
+        finally { state.Gate.Release(); }
+    }
+
+    private async Task<ScanResult> ReadCanonicalAsync(string sessionId, string path, SessionState state, CancellationToken ct)
+    {
+        state.CheckFile(path);
+        await RepairCoreAsync(sessionId, path, ct).ConfigureAwait(false);
+        var stamp = FileStamp.Read(path);
+        var scan = await ScanAsync(sessionId, path, ct).ConfigureAwait(false);
+        state.LastSequence = scan.LastSequence;
+        await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
+        if (FileStamp.Read(path) != stamp)
+        {
+            state.Invalidate();
+            throw new IOException("Conversation changed during canonical scan.");
+        }
+        state.Stamp = stamp;
+        state.IsInitialized = true;
+        state.NeedsIndexRepair = false;
+        return scan;
+    }
+
+    private async Task<IReadOnlyList<ConversationRecordV1>?> TryReadTailAsync(string sessionId, string path,
+        SessionState state, long covered, CancellationToken ct)
+    {
+        if (!state.CheckFile(path) || !state.IsInitialized || state.NeedsIndexRepair || covered > state.LastSequence)
+        {
+            return null;
+        }
+        if (covered == state.LastSequence)
+        {
+            return [];
+        }
+        var entries = await LoadIndexRangeAsync(sessionId, covered + 1, state.LastSequence + 1, ct).ConfigureAwait(false);
+        if (entries.Count != state.LastSequence - covered)
+        {
+            return null;
+        }
+        for (var i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].Sequence != covered + i + 1)
+            {
+                return null;
+            }
+        }
+        try
+        {
+            var records = await ReadIndexedRecordsAsync(sessionId, path, entries, ct).ConfigureAwait(false);
+            return state.CheckFile(path) ? records : null;
+        }
+        catch (Exception ex) when (IsInvalidRecordException(ex) || ex is EndOfStreamException)
+        {
+            return null;
         }
     }
 
@@ -521,6 +595,7 @@ public sealed class ConversationStore
         }
 
         RecordLocation location;
+        FileStamp appendedStamp;
         try
         {
             await InjectFailureAsync(ConversationStoreFailurePoint.BeforeFileAppend)
@@ -529,12 +604,14 @@ public sealed class ConversationStore
                 sessionId,
                 mode,
                 path,
+                state,
                 recordBytes).ConfigureAwait(false);
+            appendedStamp = FileStamp.Read(path);
             state.LastSequence = record.Sequence;
         }
         catch
         {
-            state.IsInitialized = false;
+            state.Invalidate();
             throw;
         }
 
@@ -551,9 +628,19 @@ public sealed class ConversationStore
             await InjectFailureAsync(ConversationStoreFailurePoint.AfterIndexWrite)
                 .ConfigureAwait(false);
             state.NeedsIndexRepair = false;
+            if (appendedStamp.Length != location.Offset + location.Length || FileStamp.Read(path) != appendedStamp
+                || (state.Stamp is { Length: > 0 } prior && location.Offset != prior.Length))
+            {
+                state.Invalidate();
+            }
+            else
+            {
+                state.Stamp = appendedStamp;
+            }
         }
         catch
         {
+            state.Invalidate();
             state.NeedsIndexRepair = true;
             throw;
         }
@@ -609,6 +696,7 @@ public sealed class ConversationStore
         SessionState state,
         CancellationToken ct)
     {
+        state.CheckFile(path);
         if (state.IsInitialized && !state.NeedsIndexRepair)
         {
             return;
@@ -617,6 +705,7 @@ public sealed class ConversationStore
         if (!state.NeedsIndexRepair
             && await TryInitializeFromIndexTailAsync(sessionId, path, state, ct).ConfigureAwait(false))
         {
+            state.Stamp = FileStamp.Read(path);
             return;
         }
 
@@ -626,6 +715,7 @@ public sealed class ConversationStore
         state.IsInitialized = true;
         await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
         state.NeedsIndexRepair = false;
+        state.Stamp = FileStamp.Read(path);
     }
 
     private async Task<bool> TryInitializeFromIndexTailAsync(
@@ -713,6 +803,7 @@ public sealed class ConversationStore
         string sessionId,
         string mode,
         string path,
+        SessionState state,
         byte[] recordBytes)
     {
         await using var stream = new FileStream(path, new FileStreamOptions
@@ -723,6 +814,12 @@ public sealed class ConversationStore
             BufferSize = 4096,
             Options = FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough
         });
+        // The session gate cannot serialize another store. Recheck after acquiring the
+        // file for writing, before accepting this append as an extension of our prefix.
+        if (!(state.Stamp is { Length: -1 } && stream.Length == 0) && !state.CheckFile(path))
+        {
+            throw new IOException("Conversation changed before append; reload the canonical history.");
+        }
         stream.Seek(0, SeekOrigin.End);
         if (stream.Length == 0)
         {
@@ -839,6 +936,7 @@ public sealed class ConversationStore
             ".",
             Guid.NewGuid().ToString("N"),
             ".bak");
+        GetSessionState(sessionId).Invalidate();
         File.Copy(path, backupPath, overwrite: false);
 
         await using (var stream = new FileStream(path, new FileStreamOptions
@@ -867,6 +965,7 @@ public sealed class ConversationStore
         string path,
         CancellationToken ct)
     {
+        await InjectFailureAsync(ConversationStoreFailurePoint.BeforeCanonicalScan).ConfigureAwait(false);
         if (!File.Exists(path))
         {
             return new ScanResult([], 0, null);
@@ -1499,31 +1598,55 @@ public sealed class ConversationStore
 
 
     /// <summary>Reads one consistent canonical-history snapshot for compaction.</summary>
-    public async Task<ConversationCompactionSource> ReadCompactionSourceAsync(
+    public Task<ConversationCompactionSource> ReadCompactionSourceAsync(
         string sessionId,
-        CancellationToken ct = default)
+        CancellationToken ct = default) => ReadCompactionSourceAsync(sessionId, null, ct);
+
+    public async Task<ConversationCompactionSource> ReadCompactionSourceAsync(
+        string sessionId, ConversationCompactCacheV1? cache, CancellationToken ct)
     {
         var canonicalPath = GetSessionPath(sessionId);
         var state = GetSessionState(sessionId);
         await state.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await RepairCoreAsync(sessionId, canonicalPath, ct).ConfigureAwait(false);
-            var scan = await ScanAsync(sessionId, canonicalPath, ct).ConfigureAwait(false);
-            state.LastSequence = scan.LastSequence;
-            state.IsInitialized = true;
-            await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
+            var scan = await ReadCanonicalAsync(sessionId, canonicalPath, state, ct).ConfigureAwait(false);
             var historySha256 = await ComputeHistorySha256Async(canonicalPath, ct)
                 .ConfigureAwait(false);
-            return new ConversationCompactionSource(
+            var source = new ConversationCompactionSource(
                 scan.Records.Select(static item => item.Record).ToArray(),
                 historySha256,
                 await ComputePrefixHashesAsync(canonicalPath, scan.Records, ct).ConfigureAwait(false));
+            if (cache is not null && CompactionCacheKeyFactory.ValidateSummaryPrefix(cache, source) is null
+                && state.CheckFile(canonicalPath))
+            {
+                state.Summary = SummaryKey.From(cache);
+            }
+            return source;
         }
         finally
         {
             state.Gate.Release();
         }
+    }
+
+    public async Task<IReadOnlyList<ConversationRecordV1>?> TryReadSummaryTailAsync(string sessionId,
+        ConversationCompactCacheV1 cache, CancellationToken ct)
+    {
+        var path = GetSessionPath(sessionId);
+        var state = GetSessionState(sessionId);
+        await state.Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (cache.SessionId != sessionId || !cache.SummaryValidated || cache.RuntimeMode != "Expert"
+                || cache.Strategy != "summary" || cache.Schema != ConversationCompactCacheV1.CurrentSchema
+                || state.Summary != SummaryKey.From(cache))
+            {
+                return null;
+            }
+            return await TryReadTailAsync(sessionId, path, state, cache.CoveredThroughSequence, ct).ConfigureAwait(false);
+        }
+        finally { state.Gate.Release(); }
     }
 
     /// <summary>Reads a rebuildable projection cache, treating malformed content as a miss.</summary>
@@ -1634,6 +1757,10 @@ public sealed class ConversationStore
 
                 ct.ThrowIfCancellationRequested();
                 File.Move(temporaryPath, cachePath, overwrite: true);
+                if (cache.SummaryValidated && state.CheckFile(canonicalPath))
+                {
+                    state.Summary = SummaryKey.From(cache);
+                }
             }
             finally
             {
@@ -2508,8 +2635,45 @@ public sealed class ConversationStore
         }
     }
 
+    private readonly record struct FileStamp(long Length, DateTime Written, DateTime Created)
+    {
+        public static FileStamp Read(string path)
+        {
+            var file = new FileInfo(path);
+            return file.Exists ? new(file.Length, file.LastWriteTimeUtc, file.CreationTimeUtc) : new(-1, default, default);
+        }
+    }
+
+    private sealed record SummaryKey(long Covered, string Hash, string Revision)
+    {
+        public static SummaryKey From(ConversationCompactCacheV1 cache) =>
+            new(cache.CoveredThroughSequence, cache.PrefixHistorySha256, cache.ProjectionRevision);
+    }
+
     private sealed class SessionState
     {
+        public FileStamp? Stamp;
+        public long? CheckedThrough;
+        public SummaryKey? Summary;
+
+        public bool CheckFile(string path)
+        {
+            if (Stamp is { } previous && previous == FileStamp.Read(path))
+            {
+                return true;
+            }
+            Invalidate();
+            return false;
+        }
+
+        public void Invalidate()
+        {
+            Stamp = null;
+            CheckedThrough = null;
+            Summary = null;
+            IsInitialized = false;
+        }
+
         public SemaphoreSlim Gate { get; } = new(1, 1);
 
         public bool IsInitialized { get; set; }

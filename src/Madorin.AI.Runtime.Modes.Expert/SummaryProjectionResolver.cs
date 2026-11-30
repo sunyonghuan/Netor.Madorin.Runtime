@@ -22,23 +22,25 @@ public static class SummaryProjectionResolver
             return new Resolution(null, source.Records.Select(ToMessage).ToArray(), reason);
         }
 
+        var summary = TryDecodeSummary(cache!);
+        return summary is null
+            ? new Resolution(null, source.Records.Select(ToMessage).ToArray(), "summary-invalid")
+            : new Resolution(cache, [summary, .. source.Records.Where(record => record.Sequence > cache!.CoveredThroughSequence).Select(ToMessage)], null);
+    }
+
+    internal static RuntimeProviderMessage? TryDecodeSummary(ConversationCompactCacheV1 cache)
+    {
         try
         {
-            var summary = cache!.ProjectionMessages.Select(message => new RuntimeProviderMessage(
+            var summary = cache.ProjectionMessages.Select(message => new RuntimeProviderMessage(
                 message.Role,
                 message.Content.Deserialize(RuntimeJsonContext.Default.ContentBlockArray)
                     ?? throw new JsonException("Summary content is missing."))).ToArray();
-            if (summary.Length != 1 || !StrictConversationSummarizer.IsValidatedSummary(summary[0]))
-            {
-                return new Resolution(null, source.Records.Select(ToMessage).ToArray(), "summary-invalid");
-            }
-            return new Resolution(cache,
-                [.. summary, .. source.Records.Where(record => record.Sequence > cache.CoveredThroughSequence).Select(ToMessage)],
-                null);
+            return summary.Length == 1 && StrictConversationSummarizer.IsValidatedSummary(summary[0]) ? summary[0] : null;
         }
         catch (JsonException)
         {
-            return new Resolution(null, source.Records.Select(ToMessage).ToArray(), "summary-invalid");
+            return null;
         }
     }
 
