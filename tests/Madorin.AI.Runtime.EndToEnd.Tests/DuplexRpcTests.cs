@@ -1,12 +1,54 @@
 using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Transport.NamedPipes;
+using System.Security.Cryptography;
 
 namespace Madorin.AI.Runtime.EndToEnd.Tests;
 
 [TestClass]
 public sealed class DuplexRpcTests
 {
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task AuthenticatedFrame_ConcurrentReceiversRespectSequence()
+    {
+        var pipeName = $"madorin.tests.auth-frame.{Guid.NewGuid():N}";
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var serverTransportTask = NamedPipeTransport.CreateServerAsync(pipeName, timeout.Token);
+        await using var senderTransport = await NamedPipeTransport.ConnectAsync(
+            pipeName,
+            timeout.Token);
+        await using var receiverTransport = await serverTransportTask;
+        var key = RandomNumberGenerator.GetBytes(32);
+        var keyText = Convert.ToBase64String(key);
+        using var sender = new AuthenticatedFrameChannel(
+            senderTransport,
+            keyText,
+            "client",
+            "server");
+        using var receiver = new AuthenticatedFrameChannel(
+            receiverTransport,
+            keyText,
+            "server",
+            "client");
+        var payloads = Enumerable.Range(0, 64)
+            .Select(static value => BitConverter.GetBytes(value))
+            .ToArray();
+        var receiveTasks = payloads
+            .Select(_ => receiver.ReceiveFrameAsync(timeout.Token).AsTask())
+            .ToArray();
+        var sendTasks = payloads
+            .Select(payload => sender.SendFrameAsync(payload, timeout.Token).AsTask())
+            .ToArray();
+
+        await Task.WhenAll(sendTasks).ConfigureAwait(false);
+        var received = await Task.WhenAll(receiveTasks).ConfigureAwait(false);
+
+        CollectionAssert.AreEquivalent(
+            payloads.Select(static value => BitConverter.ToInt32(value)).ToArray(),
+            received.Select(static frame => BitConverter.ToInt32(frame.Span)).ToArray());
+    }
+
     [TestMethod]
     public async Task DuplexPeer_NestedReverseRequest_DoesNotDeadlock()
     {

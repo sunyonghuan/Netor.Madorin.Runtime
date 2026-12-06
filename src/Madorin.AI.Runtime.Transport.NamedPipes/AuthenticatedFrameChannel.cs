@@ -16,6 +16,7 @@ public sealed class AuthenticatedFrameChannel : IDisposable
     private readonly byte[] _sendRole;
     private readonly byte[] _receiveRole;
     private readonly SemaphoreSlim _exchangeGate = new(1, 1);
+    private readonly SemaphoreSlim _receiveGate = new(1, 1);
     private long _sendSequence;
     private long _receiveSequence;
     private int _disposed;
@@ -84,6 +85,20 @@ public sealed class AuthenticatedFrameChannel : IDisposable
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        await _receiveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await ReceiveFrameCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _receiveGate.Release();
+        }
+    }
+
+    private async ValueTask<ReadOnlyMemory<byte>> ReceiveFrameCoreAsync(
+        CancellationToken cancellationToken)
+    {
         var envelope = await _transport.ReceiveFrameAsync(cancellationToken).ConfigureAwait(false);
         if (envelope.Length == 0)
         {
@@ -134,6 +149,7 @@ public sealed class AuthenticatedFrameChannel : IDisposable
         CryptographicOperations.ZeroMemory(_sessionKey);
         CryptographicOperations.ZeroMemory(_sendRole);
         CryptographicOperations.ZeroMemory(_receiveRole);
+        _receiveGate.Dispose();
         _exchangeGate.Dispose();
     }
 
