@@ -26,6 +26,7 @@ namespace Madorin.AI.Runtime.Contracts.Serialization;
 [JsonSerializable(typeof(ContentBlock))]
 [JsonSerializable(typeof(ContentBlock[]))]
 [JsonSerializable(typeof(ContextProjectionAdjustedEvent))]
+[JsonSerializable(typeof(ContextInputEstimatedEvent))]
 [JsonSerializable(typeof(ContextProjectionSnapshot))]
 [JsonSerializable(typeof(ContextPolicyHashDto))]
 [JsonSerializable(typeof(CredentialsRefreshRequestedEvent))]

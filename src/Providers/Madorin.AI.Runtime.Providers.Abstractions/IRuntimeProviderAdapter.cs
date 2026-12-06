@@ -43,3 +43,8 @@ public interface IRuntimeProviderCredentialUpdater
         CredentialsUpdateParameters parameters,
         CancellationToken ct = default);
 }
+
+public interface IProviderRequestSizeLimit
+{
+    public string? GetSizeViolation(RuntimeProviderRequest request);
+}

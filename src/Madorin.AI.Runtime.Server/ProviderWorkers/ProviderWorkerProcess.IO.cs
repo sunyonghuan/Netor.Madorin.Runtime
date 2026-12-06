@@ -8,6 +8,10 @@ namespace Madorin.AI.Runtime.Server.ProviderWorkers;
 
 public sealed partial class ProviderWorkerProcess
 {
+    internal static InvokeFrame CreateInvokeFrame(ProviderConnectionConfig connection, RuntimeProviderRequest request, string generation) =>
+        new(request.InvocationId, connection, request, generation,
+            Math.Clamp(request.MaximumBufferedBlobBytes, 1, ProviderWorkerIpc.MaxBufferedBlobBytes), request.HistoryMessageCount);
+
     public async IAsyncEnumerable<RuntimeProviderEvent> InvokeAsync(
         ProviderConnectionConfig connection,
         RuntimeProviderRequest request,
@@ -70,9 +74,7 @@ public sealed partial class ProviderWorkerProcess
             try
             {
                 await WriteFrameAsync(
-                        new InvokeFrame(request.InvocationId, connection, request, generation,
-                            Math.Clamp(request.MaximumBufferedBlobBytes, 1, ProviderWorkerIpc.MaxBufferedBlobBytes),
-                            request.HistoryMessageCount),
+                        CreateInvokeFrame(connection, request, generation),
                         cancellationToken)
                     .ConfigureAwait(false);
             }

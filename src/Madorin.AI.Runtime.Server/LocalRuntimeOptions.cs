@@ -28,8 +28,7 @@ public sealed record LocalRuntimeOptions(
     /// </summary>
     public WorkspaceInstructionsState? WorkspaceInstructionsState { get; init; }
 
-    public RuntimeLimits RuntimeLimits { get; init; } = new(
-        MaxToolResultBytesPerInvocation: 4 * 1024 * 1024);
+    public RuntimeLimits RuntimeLimits { get; init; } = new();
 
     public long MaxGlobalBlobBytes { get; init; } = 8L * 1024 * 1024 * 1024;
 

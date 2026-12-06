@@ -59,6 +59,19 @@ public sealed class LongTaskReliabilityTests
     }
 
     [TestMethod]
+    [DataRow(3)]
+    [DataRow(256)]
+    public async Task Materialize_InlineUtf8PreviewFitsIncludingItsNotice(int limit)
+    {
+        var result = new ToolResultContentBlock("call", "read", true, [new TextContentBlock(new string('界', 200))]);
+        var projected = await ToolResultPreview.MaterializeAsync(result, false, null, limit);
+        var preview = ((TextContentBlock)projected.Content[0]).Text;
+        Assert.IsLessThanOrEqualTo(limit, Encoding.UTF8.GetByteCount(preview));
+        Assert.DoesNotContain("blob", preview, StringComparison.Ordinal);
+        if (limit == 256) { StringAssert.Contains(preview, "600 bytes"); }
+    }
+
+    [TestMethod]
     public async Task WorkspaceLock_DeadHolderIsRecovered()
     {
         var workspace = Path.Combine(Path.GetTempPath(), "madorin-lock-" + Guid.NewGuid().ToString("N"));

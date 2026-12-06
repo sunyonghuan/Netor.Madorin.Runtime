@@ -72,6 +72,10 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         CancellationToken ct = default) =>
         SendRequestCoreAsync(method, parameters, timeout: null, ct);
 
+    public ValueTask<JsonRpcResponse> SendRequestAcceptingChunksAsync(
+        string method, JsonElement? parameters, CancellationToken ct = default) =>
+        SendRequestCoreAsync(method, parameters, timeout: null, ct, acceptChunks: true);
+
     public ValueTask<JsonRpcResponse> SendRequestAsync(
         string method,
         JsonElement? parameters,
@@ -82,12 +86,15 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         return SendRequestCoreAsync(method, parameters, timeout, ct);
     }
 
-    public async ValueTask<ReadOnlyMemory<byte>> SendAsync(
+    public ValueTask<ReadOnlyMemory<byte>> SendAsync(
         ReadOnlyMemory<byte> request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        SendAsync(GetMessageId(request), request, acceptChunks: false, cancellationToken);
+
+    private async ValueTask<ReadOnlyMemory<byte>> SendAsync(long expectedId,
+        ReadOnlyMemory<byte> request, bool acceptChunks, CancellationToken cancellationToken)
     {
-        var expectedId = GetMessageId(request);
-        var pending = RegisterPending(expectedId);
+        var pending = RegisterPending(expectedId, acceptChunks);
         try
         {
             await SendFrameAsync(request, cancellationToken).ConfigureAwait(false);
@@ -165,11 +172,12 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         string method,
         JsonElement? parameters,
         TimeSpan? timeout,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool acceptChunks = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
         var id = Interlocked.Increment(ref _nextId);
-        var request = new JsonRpcRequest("2.0", id, method, parameters);
+        var request = new JsonRpcRequest("2.0", id, method, parameters) { AcceptResponseChunks = acceptChunks };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(
             request,
             RuntimeJsonContext.Default.JsonRpcRequest);
@@ -182,14 +190,14 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         var effectiveToken = timeoutSource?.Token ?? ct;
         try
         {
-            var responseBytes = await SendAsync(bytes, effectiveToken).ConfigureAwait(false);
+            var responseBytes = await SendAsync(id, bytes, acceptChunks, effectiveToken).ConfigureAwait(false);
             var response = JsonSerializer.Deserialize(
                 responseBytes.Span,
                 RuntimeJsonContext.Default.JsonRpcResponse)
                 ?? throw new InvalidDataException("The control response was empty.");
-            if (!string.Equals(response.JsonRpc, "2.0", StringComparison.Ordinal))
+            if (response.Id != id || !string.Equals(response.JsonRpc, "2.0", StringComparison.Ordinal))
             {
-                throw new InvalidDataException("The control response is not JSON-RPC 2.0.");
+                throw new InvalidDataException("The JSON-RPC response version or request id is invalid.");
             }
 
             return response;
@@ -201,10 +209,10 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         }
     }
 
-    private PendingRequest RegisterPending(long id)
+    private PendingRequest RegisterPending(long id, bool acceptChunks)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
-        var pending = new PendingRequest();
+        var pending = new PendingRequest(acceptChunks);
         if (!_pendingRequests.TryAdd(id, pending))
         {
             throw new InvalidOperationException($"JSON-RPC request id '{id}' is already pending.");
@@ -228,6 +236,15 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
                 }
 
                 LastReceivedAt = DateTimeOffset.UtcNow;
+                if (RpcResponseChunk.TryDecode(frame, out var chunk))
+                {
+                    if (_pendingRequests.TryGetValue(chunk.Id, out var chunked))
+                    {
+                        chunked.Append(chunk);
+                    }
+                    continue;
+                }
+
                 if (BlobFrameProtocol.IsBlobFrame(frame))
                 {
                     DispatchBlobFrame(frame, ct);
@@ -247,9 +264,9 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
                 }
 
                 var id = GetMessageId(frame);
-                if (_pendingRequests.TryRemove(id, out var pending))
+                if (_pendingRequests.TryGetValue(id, out var pending))
                 {
-                    pending.Completion.TrySetResult(frame.ToArray());
+                    pending.CompleteInline(frame);
                 }
             }
         }
@@ -337,6 +354,26 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         var bytes = JsonSerializer.SerializeToUtf8Bytes(
             response,
             RuntimeJsonContext.Default.JsonRpcResponse);
+        var maxPayloadBytes = _authenticatedChannel?.MaxPayloadBytes ?? _transport!.MaxFrameBytes;
+        if (bytes.Length > maxPayloadBytes)
+        {
+            var chunkBytes = maxPayloadBytes - RpcResponseChunk.HeaderBytes;
+            if (request.AcceptResponseChunks && chunkBytes > 0 && bytes.Length <= RpcResponseChunk.MaxResponseBytes)
+            {
+                for (var offset = 0; offset < bytes.Length;)
+                {
+                    var data = bytes.AsMemory(offset, Math.Min(chunkBytes, bytes.Length - offset));
+                    var chunk = new RpcResponseChunk(request.Id, bytes.Length, offset, data);
+                    await SendFrameAsync(chunk.Encode(), ct).ConfigureAwait(false);
+                    offset += data.Length;
+                }
+                return;
+            }
+
+            var error = new JsonRpcError(-32099, "The RPC response exceeds the transfer size limit. Request a smaller page.");
+            bytes = JsonSerializer.SerializeToUtf8Bytes(new JsonRpcResponse("2.0", request.Id, Error: error),
+                RuntimeJsonContext.Default.JsonRpcResponse);
+        }
         await SendFrameAsync(bytes, ct).ConfigureAwait(false);
     }
 
@@ -493,9 +530,38 @@ public sealed class FramedControlChannel : IDuplexRpcPeer
         return value;
     }
 
-    private sealed class PendingRequest
+    private sealed class PendingRequest(bool acceptChunks)
     {
+        private byte[]? _buffer;
+        private int _received;
+
         public TaskCompletionSource<ReadOnlyMemory<byte>> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void CompleteInline(ReadOnlyMemory<byte> frame)
+        {
+            if (_buffer is not null)
+            {
+                throw new InvalidDataException("An inline RPC response interrupted a chunked response.");
+            }
+
+            Completion.TrySetResult(frame);
+        }
+
+        public void Append(RpcResponseChunk chunk)
+        {
+            if (!acceptChunks || chunk.Offset != _received || (_buffer is not null && chunk.TotalBytes != _buffer.Length))
+            {
+                throw new InvalidDataException("Unexpected or discontinuous RPC response chunk.");
+            }
+
+            _buffer ??= new byte[chunk.TotalBytes];
+            chunk.Data.CopyTo(_buffer.AsMemory(_received));
+            _received += chunk.Data.Length;
+            if (_received == _buffer.Length)
+            {
+                Completion.TrySetResult(_buffer);
+            }
+        }
     }
 }

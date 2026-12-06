@@ -24,7 +24,7 @@ using Madorin.AI.Runtime.Tools.Abstractions;
 
 namespace Madorin.AI.Runtime.Modes.Expert;
 
-public sealed class ExpertModeOrchestrator(
+public sealed partial class ExpertModeOrchestrator(
     IRuntimeProviderAdapter provider,
     ConversationStore store,
     SqliteSessionRepository sessionRepo,
@@ -94,8 +94,7 @@ public sealed class ExpertModeOrchestrator(
     private readonly Func<ApprovalRequest, CancellationToken, Task<ApprovalResponse>>?
         _approvalHandler = approvalHandler;
     private readonly MemoryInvocationSnapshotStore? _memorySnapshotStore = memorySnapshotStore;
-    private readonly RuntimeLimits _runtimeLimits = runtimeLimits ?? new RuntimeLimits(
-        MaxToolResultBytesPerInvocation: 4 * 1024 * 1024);
+    private readonly RuntimeLimits _runtimeLimits = runtimeLimits ?? new RuntimeLimits();
     private readonly IToolResultBlobStore? _toolResultBlobStore = toolResultBlobStore;
     private readonly ToolCatalogSnapshot? _toolCatalogSnapshot = toolCatalogSnapshot;
     private readonly ToolGateway? _toolGateway = toolGateway;
@@ -133,6 +132,7 @@ public sealed class ExpertModeOrchestrator(
     private string? _conversationLanguage;
     private readonly List<ExpertToolEvidence> _primaryToolEvidence = [];
     private readonly object _primaryEvidenceGate = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<UsageUpdatedProviderEvent> _nestedUsage = new();
 
     public RuntimeMode Mode => RuntimeMode.Expert;
 
@@ -285,7 +285,6 @@ public sealed class ExpertModeOrchestrator(
                 ct).ConfigureAwait(false);
 
             // Invoke sub-agent with the delegated task
-            long subAgentRunSequence = 1;
             var (subAgentContent, success, _) = await InvokeSubAgentAsync(
                 targetAgent.AgentId,
                 targetAgent,
@@ -294,7 +293,13 @@ public sealed class ExpertModeOrchestrator(
                 sessionId,
                 invocationId,
                 expert.Agent.AgentId,
-                ct).ConfigureAwait(false);
+                expert.ContextPolicy, ct).ConfigureAwait(false);
+            var subAgentRunSequence = Math.Max(1, await _outbox.GetNextRunSequenceAsync(runId, ct).ConfigureAwait(false));
+            while (_nestedUsage.TryDequeue(out var childUsage))
+            {
+                yield return await CreateEnvelopeAsync(runtimeInstanceId, runId, subAgentRunSequence++, MessageTypes.UsageUpdated,
+                    MapProviderEvent(childUsage).Payload, CancellationToken.None).ConfigureAwait(false);
+            }
 
             if (!success)
             {
@@ -383,19 +388,6 @@ public sealed class ExpertModeOrchestrator(
         var compactionModelId = string.IsNullOrWhiteSpace(contextPolicy.SummaryModelId)
             ? modelId
             : contextPolicy.SummaryModelId;
-        var compactionProvider = _provider;
-        Exception? compactionProviderError = null;
-        if (useSummaryStrategy)
-        {
-            try
-            {
-                compactionProvider = _providerResolver(compactionProviderId);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                compactionProviderError = ex;
-            }
-        }
         var systemMessage = new RuntimeProviderMessage(
             RuntimeProviderRoles.System,
             [new TextContentBlock(agentContext.Instructions)]);
@@ -403,213 +395,39 @@ public sealed class ExpertModeOrchestrator(
         ToolDescriptor[]? tools = _toolGateway is not null && catalogSnapshot is not null
             ? [.. catalogSnapshot.Tools]
             : null;
-        var usedFallbackEstimate = false;
-        async ValueTask<ProviderTokenEstimate> EstimateProjectionAsync(
-            RuntimeProviderMessage[] candidateMessages,
-            CancellationToken token)
-        {
-            var estimateRequest = new RuntimeProviderRequest(
-                    invocationId,
-                    expert.Agent.AgentId,
-                    providerId,
-                    modelId,
-                    [systemMessage, .. candidateMessages],
-                    Tools: tools,
-                    CancellationToken: token,
-                    Skills: CreateSkillsContext(snapshot, runId, sessionId));
-            var estimate = await _provider.EstimateTokensAsync(estimateRequest, token).ConfigureAwait(false);
-            usedFallbackEstimate = estimate.InputTokens is null;
-            return estimate.InputTokens is null ? ProviderTokenEstimator.Estimate(estimateRequest) : estimate;
-        }
-        var contextPolicyHash = CompactionCacheKeyFactory.ComputeContextPolicyHash(contextPolicy);
         var agentPromptHash = ComputePromptHash(baseSystemPrompt);
-        async Task<ContextProjectionBuilder.Result> ProjectSummaryAsync(RuntimeProviderMessage summary,
-            IReadOnlyList<ConversationRecordV1> uncoveredRecords, int coveredCount)
-        {
-            var rawTailSize = contextPolicy.TailMessageCount ?? 8;
-
-            // 从未覆盖的历史中，保留最近的 rawTailSize 条（保持工具调用的原子性）
-            RuntimeProviderMessage[] tailMessages;
-            if (rawTailSize == 0 || uncoveredRecords.Count <= rawTailSize)
-            {
-                tailMessages = uncoveredRecords.Select(SummaryProjectionResolver.ToMessage).ToArray();
-            }
-            else
-            {
-                tailMessages = ContextProjectionBuilder.BuildTailWindow(uncoveredRecords, rawTailSize);
-            }
-
-            // 构建最终消息：[摘要] + [保留的尾部]
-            var finalMessages = new RuntimeProviderMessage[1 + tailMessages.Length];
-            finalMessages[0] = summary;
-            Array.Copy(tailMessages, 0, finalMessages, 1, tailMessages.Length);
-
-            var estimate = await EstimateProjectionAsync(finalMessages, ct).ConfigureAwait(false);
-            var droppedCount = coveredCount + Math.Max(0, uncoveredRecords.Count - tailMessages.Length);
-            return new ContextProjectionBuilder.Result(
-                finalMessages,
-                "Summary",
-                droppedCount,
-                estimate.InputTokens ?? ProviderTokenEstimator.Estimate(new RuntimeProviderRequest(
-                    invocationId, expert.Agent.AgentId, providerId, modelId,
-                    [systemMessage, .. finalMessages], Tools: tools)).InputTokens ?? 0,
-                usedFallbackEstimate ? "runtime.utf8-bytes/4" : $"provider.{estimate.Accuracy.ToString().ToLowerInvariant()}");
-        }
-
         var compactionThreshold = contextPolicy.TriggerMessageCount is > 0
             ? contextPolicy.TriggerMessageCount.Value : ExpertContextPolicy.DefaultTriggerMessageCount;
-        var cache = await _store.ReadCompactCacheAsync(sessionId, ct).ConfigureAwait(false);
-        ConversationCompactionSource? fullSource = null;
-        SummaryProjectionResolver.Resolution? fullResolution = null;
-        ContextProjectionBuilder.Result? projection = null;
-        var historyMessageCount = 0;
-        // The summary describes the verified history prefix. Estimate its projection with this turn's prompt and tools.
-        if (cache is not null
-            && await _store.TryReadSummaryTailAsync(sessionId, cache, ct).ConfigureAwait(false) is { } tail
-            && (!useSummaryStrategy || tail.Count < compactionThreshold)
-            && SummaryProjectionResolver.TryDecodeSummary(cache) is { } summary)
+        var providerRequest = new RuntimeProviderRequest(invocationId, expert.Agent.AgentId, providerId, modelId,
+            [systemMessage], Tools: tools, MaxTokens: budget.OutputLimit, CancellationToken: ct,
+            Skills: CreateSkillsContext(snapshot, runId, sessionId),
+            RequestControl: (expert.RequestControl ?? new ExpertRequestControl()) with { MaxTokens = budget.OutputLimit })
         {
-            historyMessageCount = tail.Count;
-            projection = await ProjectSummaryAsync(summary, tail, checked((int)cache.CoveredThroughSequence)).ConfigureAwait(false);
-            if (projection.EstimatedTokens > tokenLimit)
-            {
-                projection = null;
-            }
-        }
-
-        if (projection is null)
+            OpenBlobRead = _toolResultBlobStore is null ? null : _toolResultBlobStore.OpenReadAsync,
+            StoreOutputBlob = CreateOutputBlobWriter(runId),
+            MaximumBufferedBlobBytes = (int)Math.Min(64L * 1024 * 1024, _runtimeLimits.MaxBlobBytes)
+        };
+        var runSequence = Math.Max(1, await _outbox.GetNextRunSequenceAsync(runId, ct).ConfigureAwait(false));
+        ProjectionOperation Prepare(RuntimeProviderRequest input) => new((report, token) => PrepareProjectionAsync(
+            sessionId, contextPolicy, compactionThreshold, tokenLimit, input, agentPromptHash,
+            request.Selection.ToolCatalogVersion, report, token), ct);
+        PreparedProjection prepared;
+        await using (var operation = Prepare(providerRequest))
         {
-            fullSource = await _store.ReadCompactionSourceAsync(sessionId, cache, ct).ConfigureAwait(false);
-            fullResolution = SummaryProjectionResolver.Resolve(fullSource, cache, agentPromptHash, request.Selection.ToolCatalogVersion);
-            if (fullResolution.Cache is { } verified)
+            await foreach (var stage in operation.Stages.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
             {
-                var uncovered = fullSource.Records.Where(r => r.Sequence > verified.CoveredThroughSequence).ToArray();
-                historyMessageCount = uncovered.Length;
-                projection = await ProjectSummaryAsync(fullResolution.Messages[0], uncovered, fullSource.Records.Count - uncovered.Length).ConfigureAwait(false);
+                yield return await CreateCompactionStageAsync(runtimeInstanceId, runId, runSequence++, operation.Id, stage).ConfigureAwait(false);
             }
-            else
+            while (_nestedUsage.TryDequeue(out var usage))
             {
-                historyMessageCount = fullSource.Records.Count;
-                projection = await ContextProjectionBuilder.BuildAsync(fullSource.Records, tokenLimit, EstimateProjectionAsync, ct).ConfigureAwait(false);
+                yield return await CreateEnvelopeAsync(runtimeInstanceId, runId, runSequence++, MessageTypes.UsageUpdated,
+                    MapProviderEvent(usage).Payload, CancellationToken.None).ConfigureAwait(false);
             }
+            prepared = await operation.Result.ConfigureAwait(false);
         }
-        var projectionCacheHit = fullResolution?.IsApplied ?? true;
-        var projectionCacheMissReason = fullResolution?.CacheMissReason;
-        if (usedFallbackEstimate)
-        {
-            projection = projection with { EstimateSource = "runtime.utf8-bytes/4" };
-        }
-
-        // 自动压缩触发条件：
-        // 1. 已有摘要且投影仍超过 token 预算 → 重新压缩
-        // 2. 尚无摘要，Summary 策略下投影已被裁剪
-        // 3. Summary 策略下，尚未覆盖的消息数达到触发条数（未配置时默认 30）
-        // 计数使用累计历史，不用本轮新增条数。已有摘要时只计未覆盖消息，避免每轮重复压缩。
-        var overTokenBudget = projectionCacheHit && projection.EstimatedTokens > tokenLimit;
-        var projectionAdjusted = !projectionCacheHit && useSummaryStrategy && projection.IsAdjusted;
-        var overMessageThreshold = useSummaryStrategy && historyMessageCount >= compactionThreshold;
-        var summaryRequired = overTokenBudget || projectionAdjusted || contextPolicy.SummaryRequired;
-        var shouldCompact = overTokenBudget || projectionAdjusted || overMessageThreshold;
-
-        if (shouldCompact)
-        {
-            var source = fullSource ?? throw new InvalidOperationException("Compaction requires canonical history.");
-            var cachedProjection = fullResolution!;
-            var history = source.Records;
-            try
-            {
-                // 仅在确需压缩时校验摘要模型，避免无效摘要选型阻断普通对话。
-                if (!useSummaryStrategy && !string.Equals(compactionProviderId, providerId, StringComparison.Ordinal))
-                {
-                    compactionProvider = _providerResolver(compactionProviderId);
-                }
-                if (compactionProviderError is not null)
-                {
-                    throw new InvalidOperationException(
-                        $"Summary Provider '{compactionProviderId}' is unavailable.",
-                        compactionProviderError);
-                }
-                ValidateCompactionModel(compactionProvider, compactionModelId);
-                var rawTailSize = contextPolicy.TailMessageCount is > 0
-                    ? contextPolicy.TailMessageCount.Value
-                    : 8;
-                var prefixCount = SummaryProjectionResolver.GetCompressiblePrefixCount(source, rawTailSize);
-                if (prefixCount == 0 || (cachedProjection.Cache is { } existing
-                    && history[prefixCount - 1].Sequence == existing.CoveredThroughSequence))
-                {
-                    if (overTokenBudget || projectionAdjusted)
-                    {
-                        throw new InvalidDataException("context_budget_exhausted: No additional historical prefix can be compacted safely.");
-                    }
-                }
-                else
-                {
-                    var summaryInput = SummaryProjectionResolver.CreateSummaryInput(source, cachedProjection, prefixCount);
-                    var summaryMessage = await StrictConversationSummarizer.GenerateAsync(
-                            compactionProvider!,
-                            compactionProviderId,
-                            compactionModelId,
-                            summaryInput,
-                            ct: ct)
-                        .ConfigureAwait(false);
-                    RuntimeProviderMessage[] candidateMessages = [summaryMessage,
-                        .. history.Skip(prefixCount).Select(SummaryProjectionResolver.ToMessage)];
-                    var after = await EstimateProjectionAsync(candidateMessages, ct).ConfigureAwait(false);
-                    var afterEstimateSource = usedFallbackEstimate ? "runtime.utf8-bytes/4"
-                        : $"provider.{after.Accuracy.ToString().ToLowerInvariant()}";
-                    var before = await EstimateProjectionAsync(cachedProjection.Messages, ct).ConfigureAwait(false);
-                    if (after.InputTokens is not { } afterTokens || afterTokens > tokenLimit
-                        || before.InputTokens is not { } beforeTokens || afterTokens >= beforeTokens)
-                    {
-                        throw new InvalidDataException("summary_not_reduced: The summary did not reduce input enough to fit the active context budget.");
-                    }
-                    var summaryProjection = new ContextProjectionBuilder.Result(candidateMessages, "Summary", prefixCount,
-                        afterTokens, afterEstimateSource);
-                    var historyEstimateRequest = new RuntimeProviderRequest(invocationId, expert.Agent.AgentId,
-                        providerId, modelId, cachedProjection.Messages, CancellationToken: ct);
-                    var beforeHistoryEstimate = await _provider.EstimateTokensAsync(historyEstimateRequest, ct).ConfigureAwait(false);
-                    var beforeHistoryTokens = beforeHistoryEstimate.InputTokens
-                        ?? ProviderTokenEstimator.Estimate(historyEstimateRequest).InputTokens ?? 0;
-                    historyEstimateRequest = historyEstimateRequest with { Messages = candidateMessages };
-                    var afterHistoryEstimate = await _provider.EstimateTokensAsync(historyEstimateRequest, ct).ConfigureAwait(false);
-                    var historyProjection = summaryProjection with
-                    {
-                        EstimatedTokens = afterHistoryEstimate.InputTokens
-                            ?? ProviderTokenEstimator.Estimate(historyEstimateRequest).InputTokens ?? 0,
-                        EstimateSource = afterHistoryEstimate.InputTokens is null ? "runtime.utf8-bytes/4"
-                            : $"provider.{afterHistoryEstimate.Accuracy.ToString().ToLowerInvariant()}"
-                    };
-                    await WriteProjectionCacheAsync(
-                                sessionId,
-                                source,
-                                historyProjection,
-                                beforeHistoryTokens,
-                                compactionProvider!,
-                                compactionProviderId,
-                                compactionModelId,
-                                contextPolicyHash,
-                                agentPromptHash,
-                                request.Selection.ToolCatalogVersion,
-                                projectionCacheMissReason,
-                                ct)
-                            .ConfigureAwait(false);
-                    projection = summaryProjection;
-                    projectionCacheHit = false;
-                }
-            }
-            catch (Exception ex) when (!summaryRequired
-                && ex is not OperationCanceledException
-                && !ct.IsCancellationRequested)
-            {
-                projectionCacheMissReason ??= "summary-failed";
-            }
-        }
-        // 只检查估算的 tokens 是否超标
-        // TailWindow 裁剪历史是正常行为，不应报错
-        if (projection.EstimatedTokens > tokenLimit)
-        {
-            throw new InvalidDataException("context_budget_exhausted: Required system, tools, or current-turn content exceeds the input budget.");
-        }
+        var projection = prepared.Projection;
+        var uncoveredCount = prepared.UncoveredCount;
+        var nextCountCheck = prepared.NextCountCheck(compactionThreshold);
         snapshot = snapshot with
         {
             ContextProjection = new ContextProjectionSnapshot(
@@ -622,8 +440,8 @@ public sealed class ExpertModeOrchestrator(
                 tokenLimit,
                 CompactionProviderId: compactionProviderId,
                 CompactionModelId: compactionModelId,
-                CacheHit: projectionCacheHit,
-                CacheMissReason: projectionCacheMissReason ?? (projection.IsAdjusted ? "projection-rebuilt" : null))
+                CacheHit: prepared.CacheHit,
+                CacheMissReason: prepared.Reason)
         };
         var updatedSnapshotJson = JsonSerializer.Serialize(
             snapshot,
@@ -634,28 +452,12 @@ public sealed class ExpertModeOrchestrator(
             snapshot,
             updatedSnapshotJson,
             ct).ConfigureAwait(false);
-        var messages = new RuntimeProviderMessage[projection.Messages.Length + 1];
-        messages[0] = systemMessage;
-        projection.Messages.CopyTo(messages, 1);
-        var providerMessages = messages.ToList();
-        var providerRequest = new RuntimeProviderRequest(
-            invocationId,
-            expert.Agent.AgentId,
-            providerId,
-            modelId,
-            [.. providerMessages],
-            Tools: tools,
-            MaxTokens: budget.OutputLimit,
-            CancellationToken: ct,
-            Skills: CreateSkillsContext(snapshot, runId, sessionId),
-            RequestControl: (expert.RequestControl ?? new ExpertRequestControl()) with { MaxTokens = budget.OutputLimit })
+        List<RuntimeProviderMessage> providerMessages = [systemMessage, .. projection.Messages];
+        providerRequest = providerRequest with
         {
+            Messages = [.. providerMessages],
             HistoryMessageCount = Math.Max(0, providerMessages.Count - 1),
-            OpenBlobRead = _toolResultBlobStore is null ? null : _toolResultBlobStore.OpenReadAsync,
-            StoreOutputBlob = CreateOutputBlobWriter(runId),
-            MaximumBufferedBlobBytes = (int)Math.Min(64L * 1024 * 1024, _runtimeLimits.MaxBlobBytes)
         };
-        long runSequence = 1;
         var startedPayload = JsonSerializer.SerializeToElement(
             new InvocationStartedEvent(invocationId, snapshot),
             RuntimeJsonContext.Default.InvocationStartedEvent);
@@ -675,7 +477,7 @@ public sealed class ExpertModeOrchestrator(
                     projection.Messages.Length,
                     projection.EstimatedTokens,
                     projection.EstimateSource,
-                    projection.Strategy),
+                    projection.Strategy, TokenLimit: tokenLimit),
                 RuntimeJsonContext.Default.ContextProjectionAdjustedEvent);
             yield return await CreateEnvelopeAsync(
                 runtimeInstanceId,
@@ -709,8 +511,7 @@ public sealed class ExpertModeOrchestrator(
         var cancelled = false;
         var maxToolRounds = _runtimeLimits.MaxToolRounds;
         var maxToolCallsPerRound = _runtimeLimits.MaxToolCallsPerRound;
-        var maxToolResultBytes = _runtimeLimits.MaxToolResultBytesPerInvocation
-            ?? 4L * 1024 * 1024;
+        var maxToolResultBytes = _runtimeLimits.MaxToolResultBytesPerInvocation;
         long totalToolResultBytes = 0;
         var roundAssistantPersisted = false;
         for (var toolRound = 0; ; toolRound++)
@@ -812,7 +613,8 @@ public sealed class ExpertModeOrchestrator(
                                     }
                                 }
                                 AccumulateAssistantContent(assistantContent, providerEvent);
-                                var mapped = MapProviderEvent(providerEvent);
+                                var mapped = MapProviderEvent(providerEvent is UsageUpdatedProviderEvent usage
+                                    ? usage with { RequestId = attemptRequest.InternalRequestId, ModelId = modelId } : providerEvent);
                                 var providerSequence = runSequence++;
                                 if (IsDroppableDelta(mapped.MessageType))
                                 {
@@ -972,6 +774,9 @@ public sealed class ExpertModeOrchestrator(
                 RunStatus.WaitingForTool,
                 ct).ConfigureAwait(false);
 
+            var previewLimit = await GetToolPreviewLimitAsync(_provider, providerRequest, systemMessage,
+                new RuntimeProviderMessage(RuntimeProviderRoles.User, request.InitialInput), providerMessages[^1], tokenLimit,
+                toolCalls.Length, ct).ConfigureAwait(false);
             foreach (var toolCall in toolCalls)
             {
                 // 单次调用再采一次，覆盖 search 注入与并发 Patch
@@ -1037,7 +842,7 @@ public sealed class ExpertModeOrchestrator(
                         ct).ConfigureAwait(false);
                 }
 
-                runSequence = await _outbox.GetNextRunSequenceAsync(runId, ct)
+                runSequence = await _outbox.GetNextRunSequenceAsync(runId, CancellationToken.None)
                     .ConfigureAwait(false);
 
                 var toolResult = CreateToolResultContent(toolCall, gatewayResult);
@@ -1092,7 +897,7 @@ public sealed class ExpertModeOrchestrator(
                     }
                     if (_planManager is not null)
                     {
-                        await _planManager.RecordToolEvidenceAsync([proof], ct).ConfigureAwait(false);
+                        await _planManager.RecordToolEvidenceAsync([proof], CancellationToken.None).ConfigureAwait(false);
                     }
                 }
                 else if (IsDelegateToAgentTool(toolCall.ToolId) && !toolResult.Success
@@ -1104,14 +909,9 @@ public sealed class ExpertModeOrchestrator(
                     await _planManager.RecordToolEvidenceAsync([proof], ct).ConfigureAwait(false);
                 }
 
-                var resultBytes = GetContentByteCount(toolResult);
-                totalToolResultBytes += resultBytes;
-                if (totalToolResultBytes > maxToolResultBytes)
+                if (maxToolResultBytes.HasValue)
                 {
-                    failure = CreateRuntimeError(
-                        RuntimeErrorCodes.LimitsIncompatible,
-                        "Tool results exceeded the configured Invocation size limit.");
-                    break;
+                    totalToolResultBytes = checked(totalToolResultBytes + GetContentByteCount(toolResult));
                 }
 
                 // 完整正文已在 Blob。发给模型前收成可见预览，避免不支持文件的 Provider 把结果丢掉。
@@ -1119,8 +919,8 @@ public sealed class ExpertModeOrchestrator(
                     toolResult,
                     ProviderSupportsFileBlobs(_provider),
                     _toolResultBlobStore,
-                    _runtimeLimits.MaxInlineContentBytes,
-                    ct).ConfigureAwait(false);
+                    previewLimit,
+                    runId, CancellationToken.None).ConfigureAwait(false);
 
                 await AppendContentAsync(
                     sessionId,
@@ -1129,11 +929,17 @@ public sealed class ExpertModeOrchestrator(
                     RuntimeProviderRoles.Tool,
                     [toolResult],
                     DateTimeOffset.UtcNow,
-                    ct).ConfigureAwait(false);
+                    CancellationToken.None).ConfigureAwait(false);
                 completedToolCallIds.Add(toolCall.CallId);
                 providerMessages.Add(new RuntimeProviderMessage(
                     RuntimeProviderRoles.Tool,
                     [toolResult]));
+                if (totalToolResultBytes > maxToolResultBytes)
+                {
+                    failure = CreateRuntimeError(RuntimeErrorCodes.LimitsIncompatible,
+                        $"Tool results exceeded the configured Invocation size limit ({totalToolResultBytes} / {maxToolResultBytes} bytes). The executed result was recorded.");
+                    break;
+                }
             }
             }
             finally
@@ -1148,6 +954,13 @@ public sealed class ExpertModeOrchestrator(
                         ? "Tool execution was cancelled before a result was recorded."
                         : failure?.Message ?? "Tool execution ended before a result was recorded.",
                     providerMessages).ConfigureAwait(false);
+            }
+
+            runSequence = Math.Max(runSequence, await _outbox.GetNextRunSequenceAsync(runId, CancellationToken.None).ConfigureAwait(false));
+            while (_nestedUsage.TryDequeue(out var usage))
+            {
+                yield return await CreateEnvelopeAsync(runtimeInstanceId, runId, runSequence++, MessageTypes.UsageUpdated,
+                    MapProviderEvent(usage).Payload, CancellationToken.None).ConfigureAwait(false);
             }
 
             if (cancelled || failure is not null)
@@ -1179,14 +992,67 @@ public sealed class ExpertModeOrchestrator(
                 IsIdempotent = false,
                 HasIrreversibleToolSideEffects = true
             };
-            var continuedEstimate = await _provider.EstimateTokensAsync(providerRequest, ct).ConfigureAwait(false);
-            var continuedTokens = continuedEstimate.InputTokens ?? ProviderTokenEstimator.Estimate(providerRequest).InputTokens;
-            if (continuedTokens is null || continuedTokens > tokenLimit)
+            uncoveredCount = checked(uncoveredCount + 1 + toolCalls.Length);
+            var continued = await EstimateInputAsync(providerRequest, ct).ConfigureAwait(false);
+            var previousCoverage = projection.DroppedMessageCount;
+            var exceedsInput = continued.Tokens > tokenLimit || FrameLimit(_provider, providerRequest) is not null;
+            if (exceedsInput || (useSummaryStrategy && uncoveredCount >= nextCountCheck && Environment.TickCount64 >= prepared.RetryAfter))
             {
-                failure = CreateRuntimeError("context_budget_exhausted",
-                    "The current invocation and its tool results exceed the input budget. Start another turn after compaction.");
-                break;
+                await using var operation = Prepare(providerRequest);
+                await foreach (var stage in operation.Stages.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
+                {
+                    yield return await CreateCompactionStageAsync(runtimeInstanceId, runId, runSequence++, operation.Id, stage).ConfigureAwait(false);
+                }
+                while (_nestedUsage.TryDequeue(out var usage))
+                {
+                    yield return await CreateEnvelopeAsync(runtimeInstanceId, runId, runSequence++, MessageTypes.UsageUpdated,
+                        MapProviderEvent(usage).Payload, CancellationToken.None).ConfigureAwait(false);
+                }
+                try
+                {
+                    prepared = await operation.Result.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    cancelled = true;
+                    break;
+                }
+                catch (SummaryProviderFailedException ex)
+                {
+                    failure = ex.ProviderError;
+                    break;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or KeyNotFoundException or TimeoutException)
+                {
+                    failure = CreateRuntimeError(exceedsInput ? "context_budget_exhausted" : "summary_failed", ex.Message);
+                    break;
+                }
+                projection = prepared.Projection;
+                uncoveredCount = prepared.UncoveredCount;
+                nextCountCheck = prepared.NextCountCheck(compactionThreshold);
+                providerMessages = [systemMessage, .. projection.Messages];
+                providerRequest = providerRequest with { Messages = [.. providerMessages], HistoryMessageCount = providerMessages.Count };
+                continued = (projection.EstimatedTokens, projection.EstimateSource);
             }
+            if (projection.DroppedMessageCount != previousCoverage)
+            {
+                var adjusted = new ContextProjectionAdjustedEvent(invocationId, projection.DroppedMessageCount,
+                    providerMessages.Count - 1, continued.Tokens, continued.Source, projection.Strategy, TokenLimit: tokenLimit);
+                yield return await CreateEnvelopeAsync(runtimeInstanceId, runId, runSequence++, MessageTypes.ContextProjectionAdjusted,
+                    JsonSerializer.SerializeToElement(adjusted, RuntimeJsonContext.Default.ContextProjectionAdjustedEvent), ct).ConfigureAwait(false);
+            }
+            else
+            {
+                var estimate = new ContextInputEstimatedEvent(invocationId, continued.Tokens, continued.Source);
+                yield return await CreateEnvelopeAsync(runtimeInstanceId, runId, runSequence++, MessageTypes.ContextInputEstimated,
+                    JsonSerializer.SerializeToElement(estimate, RuntimeJsonContext.Default.ContextInputEstimatedEvent), ct).ConfigureAwait(false);
+            }
+        }
+
+        while (_nestedUsage.TryDequeue(out var finalUsage))
+        {
+            yield return await CreateEnvelopeAsync(runtimeInstanceId, runId, runSequence++, MessageTypes.UsageUpdated,
+                MapProviderEvent(finalUsage).Payload, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (cancelled || failure is not null)
@@ -1495,7 +1361,7 @@ public sealed class ExpertModeOrchestrator(
             sessionId,
             parentInvocationId: Guid.NewGuid().ToString("N"),
             parentAgentId,
-            ct).ConfigureAwait(false);
+            expert.ContextPolicy, ct).ConfigureAwait(false);
 
         if (!success)
         {
@@ -1589,7 +1455,7 @@ public sealed class ExpertModeOrchestrator(
         {
             (subAgentContent, success, evidence) = await InvokeSubAgentAsync(
                 resolvedAgentName, targetAgent, task, runId, sessionId,
-                parentInvocationId, expert.Agent.AgentId, timeout.Token).ConfigureAwait(false);
+                parentInvocationId, expert.Agent.AgentId, expert.ContextPolicy, timeout.Token).ConfigureAwait(false);
             timeout.Token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -2002,7 +1868,7 @@ public sealed class ExpertModeOrchestrator(
 
             var (content, success, evidence) = await InvokeSubAgentAsync(
                 target.AgentId, target, step.Description ?? step.Title, runId, sessionId,
-                invocationId, expert.Agent.AgentId, ct).ConfigureAwait(false);
+                invocationId, expert.Agent.AgentId, expert.ContextPolicy, ct).ConfigureAwait(false);
             stepEvidence = evidence;
             executionResult = FlattenContentText(content);
             if (!success || string.IsNullOrWhiteSpace(executionResult))
@@ -3451,6 +3317,7 @@ public sealed class ExpertModeOrchestrator(
         string sessionId,
         string parentInvocationId,
         string parentAgentId,
+        ExpertContextPolicy? policy,
         CancellationToken ct)
     {
         var subInvocationId = Guid.NewGuid().ToString("N");
@@ -3487,6 +3354,16 @@ public sealed class ExpertModeOrchestrator(
             [new TextContentBlock(task)]);
 
         var subAgentMessages = new List<RuntimeProviderMessage> { systemMessage, userTaskMessage };
+        policy ??= new ExpertContextPolicy();
+        var childModel = subAgentProvider.Models.FirstOrDefault(item => item.Id == subAgentModelId || item.ProviderModelId == subAgentModelId);
+        if (childModel?.ContextWindow is not > 0 && subAgentProvider is IRuntimeProviderModelCatalogSource childCatalog)
+        {
+            childModel = (await childCatalog.FetchModelsAsync(ct).ConfigureAwait(false))
+                .FirstOrDefault(item => item.Id == subAgentModelId || item.ProviderModelId == subAgentModelId) ?? childModel;
+        }
+        var childBudget = ContextTokenBudget.Resolve(childModel, policy.MaxTokens);
+        var retryAfter = 0L;
+        long totalResultBytes = 0;
 
         ToolCatalogSnapshot? CaptureSubAgentCatalog()
         {
@@ -3524,6 +3401,7 @@ public sealed class ExpertModeOrchestrator(
                 subAgentModelId,
                 [.. subAgentMessages],
                 Tools: tools,
+                MaxTokens: childBudget.OutputLimit,
                 CancellationToken: ct,
                 Skills: null,
                 RequestControl: null)
@@ -3532,6 +3410,20 @@ public sealed class ExpertModeOrchestrator(
                 StoreOutputBlob = CreateOutputBlobWriter(runId),
                 MaximumBufferedBlobBytes = (int)Math.Min(64L * 1024 * 1024, _runtimeLimits.MaxBlobBytes)
             };
+
+            try
+            {
+                var projection = await PrepareChildRequestAsync(subAgentProvider, subAgentRequest, policy, childBudget,
+                    retryAfter, ct).ConfigureAwait(false);
+                subAgentRequest = projection.Request.CreateAttempt(0);
+                retryAfter = projection.RetryAfter;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && IsSummaryFailure(ex))
+            {
+                Trace.TraceWarning("Child context projection failed for agent {0}: {1}", subAgentName, ex.Message);
+                return ([], false, evidence.ToArray());
+            }
+            if (retryAfter == 0) { subAgentMessages = [.. subAgentRequest.Messages]; }
 
             // Call provider
             var completed = false;
@@ -3544,6 +3436,9 @@ public sealed class ExpertModeOrchestrator(
             {
                 switch (providerEvent)
                 {
+                    case UsageUpdatedProviderEvent usage:
+                        _nestedUsage.Enqueue(usage with { RequestId = subAgentRequest.InternalRequestId, ModelId = subAgentModelId, NestingLevel = 1 });
+                        break;
                     case InvocationCompletedProviderEvent:
                         completed = true;
                         break;
@@ -3600,6 +3495,8 @@ public sealed class ExpertModeOrchestrator(
                 RuntimeProviderRoles.Assistant,
                 [.. assistantContent]));
 
+            var previewLimit = await GetToolPreviewLimitAsync(subAgentProvider, subAgentRequest, systemMessage,
+                userTaskMessage, subAgentMessages[^1], childBudget.InputLimit, toolCalls.Length, ct).ConfigureAwait(false);
             // Execute tool calls with ParentAgentId
             foreach (var toolCall in toolCalls)
             {
@@ -3656,6 +3553,12 @@ public sealed class ExpertModeOrchestrator(
                 evidence.Add(new ExpertToolEvidence(
                     subAgentName, toolCall.CallId, toolCall.ToolId,
                     toolResult.Success, DateTimeOffset.UtcNow));
+                if (_runtimeLimits.MaxToolResultBytesPerInvocation is { } quota && (totalResultBytes += GetContentByteCount(toolResult)) > quota)
+                {
+                    return ([], false, evidence.ToArray());
+                }
+                toolResult = await ToolResultPreview.MaterializeAsync(toolResult, ProviderSupportsFileBlobs(subAgentProvider),
+                    _toolResultBlobStore, previewLimit, runId, ct).ConfigureAwait(false);
                 subAgentMessages.Add(new RuntimeProviderMessage(
                     RuntimeProviderRoles.Tool,
                     [toolResult]));

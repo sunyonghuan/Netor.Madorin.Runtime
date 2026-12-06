@@ -55,7 +55,7 @@ public static class BlobFrameProtocol
         }
 
         var totalLength = checked(HeaderLength + metadata.Length + data.Length);
-        if (totalLength > NamedPipeTransport.MaxControlMessageBytes - 44)
+        if (totalLength > NamedPipeTransport.MaxControlMessageBytes - AuthenticatedFrameChannel.EnvelopeOverhead)
         {
             throw new InvalidDataException("Blob frame exceeds the control frame size limit.");
         }

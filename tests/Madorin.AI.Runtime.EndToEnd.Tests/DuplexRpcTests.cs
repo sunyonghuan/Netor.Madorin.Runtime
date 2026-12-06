@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Text;
 using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Transport.NamedPipes;
@@ -8,6 +10,26 @@ namespace Madorin.AI.Runtime.EndToEnd.Tests;
 [TestClass]
 public sealed class DuplexRpcTests
 {
+    [TestMethod]
+    public async Task AuthenticatedFrame_RejectedWritePreservesSequenceAtExactPayloadLimit()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        const int frameLimit = 256;
+        var pipe = $"madorin.tests.frame-budget.{Guid.NewGuid():N}";
+        var accept = NamedPipeTransport.CreateServerAsync(pipe, frameLimit, timeout.Token);
+        await using var client = await NamedPipeTransport.ConnectAsync(pipe, frameLimit, timeout.Token);
+        await using var server = await accept;
+        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        using var sender = new AuthenticatedFrameChannel(server, key, "runtime", "host");
+        using var receiver = new AuthenticatedFrameChannel(client, key, "host", "runtime");
+        var largest = new byte[frameLimit - AuthenticatedFrameChannel.EnvelopeOverhead];
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await sender.SendFrameAsync(new byte[largest.Length + 1], timeout.Token));
+        var received = receiver.ReceiveFrameAsync(timeout.Token).AsTask();
+        await sender.SendFrameAsync(largest, timeout.Token);
+        CollectionAssert.AreEqual(largest, (await received).ToArray());
+    }
+
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
     public async Task AuthenticatedFrame_ConcurrentReceiversRespectSequence()
@@ -130,6 +152,59 @@ public sealed class DuplexRpcTests
                 "runtime.timeout",
                 null,
                 TimeSpan.FromMilliseconds(50)).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task CancelledChunkedResponse_DoesNotAffectNextRequest()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pipe = $"madorin.tests.chunks.{Guid.NewGuid():N}";
+        var accept = NamedPipeTransport.CreateServerAsync(pipe, timeout.Token);
+        await using var client = new FramedControlChannel(await NamedPipeTransport.ConnectAsync(pipe, timeout.Token));
+        await using var server = await accept;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        var abandoned = client.SendRequestAcceptingChunksAsync("history", null, cancel.Token).AsTask();
+        var id = await ReadRequestIdAsync(server, timeout.Token);
+        var bytes = Encoding.UTF8.GetBytes($$"""{"jsonrpc":"2.0","id":{{id}},"result":true}""");
+        await server.SendFrameAsync(EncodeChunk(id, bytes.Length, 0, bytes.AsSpan(0, 8)), timeout.Token);
+        await cancel.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => abandoned);
+        var next = client.SendRequestAsync("heartbeat", null, timeout.Token).AsTask();
+        var nextId = await ReadRequestIdAsync(server, timeout.Token);
+        await server.SendFrameAsync(EncodeChunk(id, bytes.Length, 8, bytes.AsSpan(8)), timeout.Token);
+        await server.SendFrameAsync(Encoding.UTF8.GetBytes($$"""{"jsonrpc":"2.0","id":{{nextId}},"result":true}"""), timeout.Token);
+        Assert.IsTrue((await next).Result!.Value.GetBoolean());
+    }
+
+    [TestMethod]
+    public async Task DiscontinuousResponseChunk_FailsPendingRequest()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pipe = $"madorin.tests.chunks.{Guid.NewGuid():N}";
+        var accept = NamedPipeTransport.CreateServerAsync(pipe, timeout.Token);
+        await using var client = new FramedControlChannel(await NamedPipeTransport.ConnectAsync(pipe, timeout.Token));
+        await using var server = await accept;
+        var request = client.SendRequestAcceptingChunksAsync("history", null, timeout.Token).AsTask();
+        var id = await ReadRequestIdAsync(server, timeout.Token);
+        await server.SendFrameAsync(EncodeChunk(id, 12, 1, "{}"u8), timeout.Token);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => request);
+    }
+
+    private static async Task<long> ReadRequestIdAsync(NamedPipeTransport server, CancellationToken ct)
+    {
+        using var request = JsonDocument.Parse(await server.ReceiveFrameAsync(ct));
+        return request.RootElement.GetProperty("id").GetInt64();
+    }
+
+    private static byte[] EncodeChunk(long id, int total, int offset, ReadOnlySpan<byte> data)
+    {
+        var frame = new byte[20 + data.Length];
+        "MRC1"u8.CopyTo(frame);
+        BinaryPrimitives.WriteInt64BigEndian(frame.AsSpan(4), id);
+        BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(12), total);
+        BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(16), offset);
+        data.CopyTo(frame.AsSpan(20));
+        return frame;
     }
 
     private static async Task<(FramedControlChannel Client, FramedControlChannel Server)>

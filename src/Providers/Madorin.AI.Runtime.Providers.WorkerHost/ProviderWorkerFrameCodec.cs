@@ -18,6 +18,29 @@ public readonly record struct ProviderWorkerFrameReadResult(
 /// <summary>Length-prefixed big-endian JSON frames. Does not kill the process on oversize.</summary>
 public static class ProviderWorkerFrameCodec
 {
+    public static long GetSerializedLength(ProviderWorkerFrame frame)
+    {
+        using var counter = new ByteCounter();
+        JsonSerializer.Serialize(counter, frame, ProviderWorkerJsonContext.Default.ProviderWorkerFrame);
+        return counter.Length;
+    }
+
+    private sealed class ByteCounter : Stream
+    {
+        private long _length;
+        public override long Length => _length;
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Position { get => _length; set => throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) => _length += count;
+        public override void Write(ReadOnlySpan<byte> buffer) => _length += buffer.Length;
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
     public static async Task WriteAsync(
         Stream stream,
         ProviderWorkerFrame frame,

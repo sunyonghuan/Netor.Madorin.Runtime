@@ -48,7 +48,12 @@ public sealed record UsageUpdatedProviderEvent(
     string InvocationId,
     int? InputTokens,
     int? OutputTokens,
-    ProviderUsageAccuracy Accuracy = ProviderUsageAccuracy.Exact) : RuntimeProviderEvent(InvocationId);
+    ProviderUsageAccuracy Accuracy = ProviderUsageAccuracy.Exact) : RuntimeProviderEvent(InvocationId)
+{
+    public string? RequestId { get; init; }
+    public string? ModelId { get; init; }
+    public int? NestingLevel { get; init; }
+}
 
 public sealed record ProjectionAdjustedProviderEvent(
     string InvocationId,

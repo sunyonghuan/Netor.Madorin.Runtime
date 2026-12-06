@@ -45,7 +45,14 @@ public static class StrictConversationSummarizer
         ArgumentNullException.ThrowIfNull(messages);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TotalTimeout);
-        var token = deadline.Token;
+        return await GenerateCoreAsync(provider, providerId, modelId, messages, inputTokenBudget,
+            new GenerationState(), deadline.Token).ConfigureAwait(false);
+    }
+
+    internal static async Task<RuntimeProviderMessage> GenerateCoreAsync(IRuntimeProviderAdapter provider,
+        string providerId, string modelId, RuntimeProviderMessage[] messages, int? inputTokenBudget,
+        GenerationState state, CancellationToken token)
+    {
         var model = provider.Models.FirstOrDefault(candidate => candidate.Id == modelId || candidate.ProviderModelId == modelId);
         if (model?.ContextWindow is not > 0 && provider is IRuntimeProviderModelCatalogSource catalogSource)
         {
@@ -56,7 +63,6 @@ public static class StrictConversationSummarizer
             ? Math.Min(inputTokenBudget.Value, SummarySliceInputTokens)
             : SummarySliceInputTokens;
         var budget = ContextTokenBudget.Resolve(model, sliceBudget);
-        var state = new GenerationState();
         var material = messages;
         for (var level = 0; level < 8; level++)
         {
@@ -97,7 +103,8 @@ public static class StrictConversationSummarizer
             var request = CreateRequest(batch, correction: true);
             var estimate = await provider.EstimateTokensAsync(request, token).ConfigureAwait(false);
             var inputTokens = estimate.InputTokens ?? ProviderTokenEstimator.Estimate(request).InputTokens;
-            return inputTokens is { } count && count <= budget.InputLimit;
+            return inputTokens is { } count && count <= budget.InputLimit
+                && (provider is not IProviderRequestSizeLimit limit || limit.GetSizeViolation(request) is null);
         }
 
         async Task<List<RuntimeProviderMessage[]>> PartitionAsync(RuntimeProviderMessage[] input)
@@ -137,6 +144,7 @@ public static class StrictConversationSummarizer
             RuntimeProviderMessage[] batch, int level, int batchIndex, int batchCount)
         {
             var correction = false;
+            var attempt = 1;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -149,7 +157,7 @@ public static class StrictConversationSummarizer
                 using var requestDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 requestDeadline.CancelAfter(RequestTimeout);
                 var requestToken = requestDeadline.Token;
-                var request = CreateRequest(batch, correction) with
+                var request = CreateRequest(batch, correction).CreateAttempt(0) with
                 {
                     CancellationToken = requestToken,
                     UseNonStreamingResponse = nonStreaming
@@ -180,7 +188,7 @@ public static class StrictConversationSummarizer
                         (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds));
                 try
                 {
-                    var text = await ReadResponseAsync(provider, request, progress, CreateProviderFailure, requestToken)
+                    var text = await ReadResponseAsync(provider, request, progress, CreateProviderFailure, state.OnUsage, requestToken)
                         .ConfigureAwait(false);
                     var json = ValidateJson(text);
                     var result = new RuntimeProviderMessage(RuntimeProviderRoles.Assistant,
@@ -206,7 +214,7 @@ public static class StrictConversationSummarizer
                     && !token.IsCancellationRequested)
                 {
                     // 单次请求超时：转换为带诊断的 ProviderTimeout，避免与整体超时混为一谈。
-                    throw CreateProviderFailure(ProviderErrorFactory.Create(
+                    var timeout = CreateProviderFailure(ProviderErrorFactory.Create(
                         providerId,
                         new TimeoutException(
                             $"The summary request did not finish within {RequestTimeout.TotalSeconds:0} seconds."),
@@ -215,6 +223,16 @@ public static class StrictConversationSummarizer
                             progress.EventCount,
                             startedAt,
                             nonStreaming)));
+                    if (!await TryRetryAsync(timeout.ProviderError).ConfigureAwait(false)) { throw timeout; }
+                }
+                catch (SummaryProviderFailedException ex) when (!token.IsCancellationRequested)
+                {
+                    if (!await TryRetryAsync(ex.ProviderError).ConfigureAwait(false)) { throw; }
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or IOException or TimeoutException or RuntimeProviderException)
+                {
+                    var error = ex is RuntimeProviderException failure ? failure.Error : ProviderErrorFactory.Create(providerId, ex);
+                    if (!await TryRetryAsync(error).ConfigureAwait(false)) { throw CreateProviderFailure(error); }
                 }
                 catch (InvalidDataException ex) when (!token.IsCancellationRequested)
                 {
@@ -226,11 +244,21 @@ public static class StrictConversationSummarizer
                     correction = true;
                 }
             }
+
+            async ValueTask<bool> TryRetryAsync(RuntimeError error)
+            {
+                if (attempt >= 3 || !error.IsRetryable || state.OnRetry is null || state.RequestCount >= 64) { return false; }
+                state.OnRetry(++attempt);
+                await Task.Delay(TimeSpan.FromMilliseconds(200 * (attempt - 1)), token).ConfigureAwait(false);
+                return true;
+            }
         }
     }
 
-    private sealed class GenerationState
+    internal sealed class GenerationState(Action<int>? onRetry = null, Action<UsageUpdatedProviderEvent>? onUsage = null)
     {
+        public Action<int>? OnRetry { get; } = onRetry;
+        public Action<UsageUpdatedProviderEvent>? OnUsage { get; } = onUsage;
         public bool CorrectionUsed { get; set; }
         public int RequestCount { get; set; }
 
@@ -285,6 +313,7 @@ public static class StrictConversationSummarizer
         RuntimeProviderRequest request,
         ResponseProgress progress,
         Func<RuntimeError, Exception> createProviderFailure,
+        Action<UsageUpdatedProviderEvent>? onUsage,
         CancellationToken ct)
     {
         var text = new StringBuilder();
@@ -315,7 +344,10 @@ public static class StrictConversationSummarizer
                     throw new InvalidDataException("Summary returned a forbidden tool call.");
                 case InvocationFailedProviderEvent failed:
                     throw createProviderFailure(failed.Error);
-                case ReasoningDeltaProviderEvent or ReasoningCompletedProviderEvent or UsageUpdatedProviderEvent or ProjectionAdjustedProviderEvent:
+                case UsageUpdatedProviderEvent usage:
+                    onUsage?.Invoke(usage with { RequestId = request.InternalRequestId, ModelId = request.ModelId, NestingLevel = 1 });
+                    break;
+                case ReasoningDeltaProviderEvent or ReasoningCompletedProviderEvent or ProjectionAdjustedProviderEvent:
                     break;
                 default:
                     throw new InvalidDataException("Summary returned an unsupported provider event.");

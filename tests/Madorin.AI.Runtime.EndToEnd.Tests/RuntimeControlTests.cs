@@ -7,6 +7,7 @@ using Madorin.AI.Runtime.Client;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Contracts.Serialization;
 using Madorin.AI.Runtime.Entities;
+using Madorin.AI.Runtime.Persistence.Files;
 using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Server;
 using Madorin.AI.Runtime.Transport.NamedPipes;
@@ -17,6 +18,142 @@ namespace Madorin.AI.Runtime.EndToEnd.Tests;
 public sealed class RuntimeControlTests
 {
     public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    [Timeout(90_000, CooperativeCancellation = true)]
+    public async Task ReleasedCli_HistoryLimitDoesNotDisconnectTheOwningClient()
+    {
+        var cli = Environment.GetEnvironmentVariable("MADORIN_COMPAT_TEST_CLI");
+        if (string.IsNullOrWhiteSpace(cli)) { Assert.Inconclusive("Set MADORIN_COMPAT_TEST_CLI to a released Runtime executable."); }
+        var workspace = CreateTemporaryDirectory();
+        try
+        {
+            var data = Path.Combine(workspace, ".madorin");
+            var ct = TestContext.CancellationToken;
+            var options = new RuntimeClientOptions("isolated", Guid.NewGuid().ToString("N"), RuntimeExecutablePath: cli,
+                WorkspaceDirectory: workspace, DataDirectory: data, StartPolicy: RuntimeStartPolicy.AlwaysStart);
+            await using var client = await RuntimeClient.CreateAsync(options, ct);
+            await using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(data, "state.db")};Pooling=False");
+            await connection.OpenAsync(ct);
+            var session = await new Madorin.AI.Runtime.Persistence.Sqlite.SqliteSessionRepository(connection)
+                .CreateSessionAsync(RuntimeMode.Expert, "compat", TimeSpan.FromMinutes(1), ct);
+            var store = new ConversationStore(data);
+            var size = 0;
+            async Task AddAsync(string role, int characters)
+            {
+                var content = JsonSerializer.SerializeToElement<ContentBlock[]>([new TextContentBlock(new string('界', characters))], RuntimeJsonContext.Default.ContentBlockArray);
+                await store.AppendMessageAsync(session, "expert", new ConversationMessageDraft("round", "agent", role, content, DateTimeOffset.UtcNow), ct);
+                size += characters;
+            }
+            await AddAsync("user", 1);
+            for (var index = 0; index < 8; index++) { await AddAsync("assistant", 25_000); }
+            var page = await client.ReadSessionHistoryRoundsAsync(new(session, 1), ct);
+            Assert.HasCount(9, page.Messages);
+            Assert.AreEqual(size, page.Messages.SelectMany(item => item.Content).OfType<TextContentBlock>().Sum(block => block.Text.Length));
+            await AddAsync("user", 200_000);
+            if (Environment.GetEnvironmentVariable("MADORIN_COMPAT_SINGLE_RECORD_UNSUPPORTED") == "1")
+            {
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await client.ReadSessionHistoryAsync(new(session, 9, 1), ct));
+                StringAssert.Contains(error.Message, "-32099");
+            }
+            else
+            {
+                var large = await client.ReadSessionHistoryAsync(new(session, 9, 1), ct);
+                Assert.AreEqual(200_000, ((TextContentBlock)large.Messages.Single().Content.Single()).Text.Length);
+            }
+            await client.HeartbeatAsync(ct);
+            Assert.AreEqual(RuntimeClientState.Connected, client.State);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task OversizedHistory_RestoresCompleteRoundAndKeepsControlConnection()
+    {
+        var workspace = CreateTemporaryDirectory();
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var ct = shutdown.Token;
+        var options = new RuntimeServerOptions(workspace)
+        {
+            HandshakeSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
+            ProviderResolver = _ => new CompletingProviderAdapter(),
+            MemoryUserHome = Path.Combine(workspace, "home")
+        };
+        try
+        {
+            await using var server = await RuntimeServer.StartAsync(options, ct);
+            var serverTask = server.RunAsync(ct);
+            try
+            {
+                await using var client = new RuntimeClient(new RuntimeClientOptions(server.PipeName,
+                    Guid.NewGuid().ToString("N"), HandshakeSecret: options.HandshakeSecret));
+                await client.ConnectAsync(ct);
+                var run = await client.StartNewSessionRunAsync(CreateRequest("history", "history-run"), ct);
+                await ReadRunEventAsync(client, run, MessageTypes.RunCompleted, ct);
+                var session = (await client.QueryRunAsync(run, ct)).SessionId;
+                var store = new ConversationStore(options.DataDirectory);
+                var text = new string('界', 200_000);
+                var content = JsonSerializer.SerializeToElement<ContentBlock[]>([new TextContentBlock(text)],
+                    RuntimeJsonContext.Default.ContentBlockArray);
+                var record = await store.AppendMessageAsync(session, "expert", new ConversationMessageDraft(
+                    "large-round", "agent", "user", content, DateTimeOffset.UtcNow), ct);
+                var parameters = new SessionHistoryRoundsReadParameters(session, RoundCount: 1);
+                var legacy = await client.ControlPeer.SendRequestAsync(MessageTypes.SessionHistoryRoundsRead,
+                    JsonSerializer.SerializeToElement(parameters, RuntimeJsonContext.Default.SessionHistoryRoundsReadParameters), ct);
+                Assert.AreEqual(-32099, legacy.Error?.Code);
+
+                var roundsTask = client.ReadSessionHistoryRoundsAsync(parameters, ct).AsTask();
+                var recordsTask = client.ReadSessionHistoryAsync(new SessionHistoryReadParameters(session,
+                    Cursor: record.Sequence - 1, PageSize: 1), ct).AsTask();
+                await Task.WhenAll(roundsTask, recordsTask, client.HeartbeatAsync(ct).AsTask());
+                var rounds = await roundsTask;
+                Assert.AreEqual(record.Sequence, rounds.OldestUserSequence);
+                Assert.IsTrue(rounds.HasOlder);
+                Assert.AreEqual(text, ((TextContentBlock)rounds.Messages.Single().Content.Single()).Text);
+                var records = await recordsTask;
+                Assert.AreEqual(text, ((TextContentBlock)records.Messages.Single().Content.Single()).Text);
+                Assert.IsNull(records.NextCursor);
+                var older = await client.ReadSessionHistoryRoundsAsync(parameters with { BeforeSequence = record.Sequence }, ct);
+                Assert.IsTrue(older.Messages.All(message => message.Sequence < record.Sequence));
+                Assert.IsNotEmpty(older.Messages);
+
+                var medium = JsonSerializer.SerializeToElement<ContentBlock[]>([new TextContentBlock(new string('界', 55_000))],
+                    RuntimeJsonContext.Default.ContentBlockArray);
+                var sequences = new List<long>();
+                for (var index = 0; index < 5; index++)
+                {
+                    var added = await store.AppendMessageAsync(session, "expert", new ConversationMessageDraft(
+                        "small-round-" + index, "agent", "user", medium, DateTimeOffset.UtcNow), ct);
+                    sequences.Add(added.Sequence);
+                }
+                var newest = await client.ControlPeer.SendRequestAsync(MessageTypes.SessionHistoryRoundsRead,
+                    JsonSerializer.SerializeToElement(parameters with { RoundCount = 5 }, RuntimeJsonContext.Default.SessionHistoryRoundsReadParameters), ct);
+                var slice = newest.Result!.Value.Deserialize(RuntimeJsonContext.Default.SessionHistoryRoundsReadResult)!;
+                Assert.IsTrue(slice.HasOlder);
+                Assert.IsTrue(slice.Messages.Length is > 0 and < 5);
+                CollectionAssert.AreEqual(sequences.TakeLast(slice.Messages.Length).ToArray(), slice.Messages.Select(message => message.Sequence).ToArray());
+                var previous = await client.ControlPeer.SendRequestAsync(MessageTypes.SessionHistoryRoundsRead,
+                    JsonSerializer.SerializeToElement(parameters with { BeforeSequence = slice.OldestUserSequence }, RuntimeJsonContext.Default.SessionHistoryRoundsReadParameters), ct);
+                var preceding = previous.Result!.Value.Deserialize(RuntimeJsonContext.Default.SessionHistoryRoundsReadResult)!;
+                Assert.AreEqual(slice.OldestUserSequence - 1, preceding.Messages.Single().Sequence);
+                Assert.AreEqual(RuntimeClientState.Connected, client.State);
+            }
+            finally
+            {
+                await shutdown.CancelAsync();
+                await serverTask;
+            }
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
 
     [TestMethod]
     [DoNotParallelize]

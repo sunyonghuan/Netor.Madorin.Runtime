@@ -9,6 +9,7 @@ public sealed class AuthenticatedFrameChannel : IDisposable
 {
     private const int HeaderLength = 12;
     private const int MacLength = 32;
+    public const int EnvelopeOverhead = HeaderLength + MacLength;
     private static ReadOnlySpan<byte> Magic => "MAF1"u8;
 
     private readonly NamedPipeTransport _transport;
@@ -16,6 +17,7 @@ public sealed class AuthenticatedFrameChannel : IDisposable
     private readonly byte[] _sendRole;
     private readonly byte[] _receiveRole;
     private readonly SemaphoreSlim _exchangeGate = new(1, 1);
+    private readonly SemaphoreSlim _sendGate = new(1, 1);
     private readonly SemaphoreSlim _receiveGate = new(1, 1);
     private long _sendSequence;
     private long _receiveSequence;
@@ -59,13 +61,35 @@ public sealed class AuthenticatedFrameChannel : IDisposable
         }
     }
 
+    internal int MaxPayloadBytes => _transport.MaxFrameBytes - EnvelopeOverhead;
+
     public async ValueTask SendFrameAsync(
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        var sequence = checked(++_sendSequence);
-        var envelope = new byte[checked(HeaderLength + payload.Length + MacLength)];
+        if (payload.Length > MaxPayloadBytes)
+        {
+            throw new InvalidDataException($"Authenticated payload exceeds {MaxPayloadBytes} bytes.");
+        }
+
+        await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var sequence = checked(_sendSequence + 1);
+            await WriteEnvelopeAsync(sequence, payload, cancellationToken).ConfigureAwait(false);
+            _sendSequence = sequence;
+        }
+        finally
+        {
+            _sendGate.Release();
+        }
+    }
+
+    private async ValueTask WriteEnvelopeAsync(long sequence, ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken)
+    {
+        var envelope = new byte[EnvelopeOverhead + payload.Length];
         Magic.CopyTo(envelope);
         BinaryPrimitives.WriteInt64BigEndian(envelope.AsSpan(4, sizeof(long)), sequence);
         payload.Span.CopyTo(envelope.AsSpan(HeaderLength, payload.Length));
@@ -149,6 +173,7 @@ public sealed class AuthenticatedFrameChannel : IDisposable
         CryptographicOperations.ZeroMemory(_sessionKey);
         CryptographicOperations.ZeroMemory(_sendRole);
         CryptographicOperations.ZeroMemory(_receiveRole);
+        _sendGate.Dispose();
         _receiveGate.Dispose();
         _exchangeGate.Dispose();
     }

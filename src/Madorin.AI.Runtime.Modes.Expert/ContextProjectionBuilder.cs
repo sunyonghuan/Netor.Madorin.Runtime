@@ -35,11 +35,15 @@ public static class ContextProjectionBuilder
         return selected.SelectMany(static unit => unit.Messages).ToArray();
     }
 
-    public static async Task<Result> BuildAsync(
+    public static Task<Result> BuildAsync(
         IReadOnlyList<ConversationRecordV1> history,
         int tokenLimit,
         Func<RuntimeProviderMessage[], CancellationToken, ValueTask<ProviderTokenEstimate>> estimator,
-        CancellationToken ct = default)
+        CancellationToken ct = default) => BuildAsync(history, tokenLimit, estimator, static _ => true, ct);
+
+    internal static async Task<Result> BuildAsync(IReadOnlyList<ConversationRecordV1> history, int tokenLimit,
+        Func<RuntimeProviderMessage[], CancellationToken, ValueTask<ProviderTokenEstimate>> estimator,
+        Func<RuntimeProviderMessage[], bool> fitsTransport, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(history);
         ArgumentNullException.ThrowIfNull(estimator);
@@ -47,7 +51,7 @@ public static class ContextProjectionBuilder
         var units = BuildAtomicUnits(history);
         var allMessages = units.SelectMany(static unit => unit.Messages).ToArray();
         var fullEstimate = await EstimateAsync(allMessages, estimator, ct).ConfigureAwait(false);
-        if (fullEstimate.Tokens <= tokenLimit)
+        if (fullEstimate.Tokens <= tokenLimit && fitsTransport(allMessages))
         {
             return new Result(
                 allMessages,
@@ -68,7 +72,7 @@ public static class ContextProjectionBuilder
                 .ToArray();
             var candidateEstimate = await EstimateAsync(candidateMessages, estimator, ct)
                 .ConfigureAwait(false);
-            if (selected.Count > 1 && candidateEstimate.Tokens > tokenLimit)
+            if (selected.Count > 1 && (candidateEstimate.Tokens > tokenLimit || !fitsTransport(candidateMessages)))
             {
                 selected.RemoveAt(0);
                 break;

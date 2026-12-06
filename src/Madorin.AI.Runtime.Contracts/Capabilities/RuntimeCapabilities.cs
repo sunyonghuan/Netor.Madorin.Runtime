@@ -15,4 +15,8 @@ public sealed record RuntimeCapabilities(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     bool? ToolPermissions = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    SkillsCapabilities? Skills = null);
+    SkillsCapabilities? Skills = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HistoryResponseChunks { get; init; }
+}

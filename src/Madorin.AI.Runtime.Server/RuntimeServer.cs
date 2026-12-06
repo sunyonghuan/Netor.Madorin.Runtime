@@ -952,7 +952,7 @@ public sealed class RuntimeServer : IAsyncDisposable
                     ReverseRpc: supportsStage5 ? true : null,
                     ToolCatalog: supportsStage5 ? true : null,
                     ToolPermissions: supportsStage5 ? true : null,
-                    Skills: CreateSkillsCapabilities()),
+                    Skills: CreateSkillsCapabilities()) { HistoryResponseChunks = true },
                 CreateNegotiatedLimits(supportsStage5),
                 EventPipeName,
                 _heartbeatIntervalSeconds);
@@ -1844,13 +1844,15 @@ public sealed class RuntimeServer : IAsyncDisposable
                 parameters.IncludeReasoning,
                 parameters.IncludeToolCalls))
             .ToArray();
-        var result = new SessionHistoryReadResult(
-            messages,
-            hasMore && messages.Length > 0 ? messages[^1].Sequence : null);
-        var payload = JsonSerializer.SerializeToElement(
-            result,
-            RuntimeJsonContext.Default.SessionHistoryReadResult);
-        return new JsonRpcResponse("2.0", request.Id, payload);
+        while (true)
+        {
+            var result = new SessionHistoryReadResult(messages, hasMore && messages.Length > 0 ? messages[^1].Sequence : null);
+            var payload = JsonSerializer.SerializeToElement(result, RuntimeJsonContext.Default.SessionHistoryReadResult);
+            var response = new JsonRpcResponse("2.0", request.Id, payload);
+            if (messages.Length <= 1 || HistoryResponseFits(request, response)) { return response; }
+            messages = messages[..(messages.Length / 2)];
+            hasMore = true;
+        }
     }
 
     private async Task<JsonRpcResponse> CreateSessionHistoryRoundsReadResponseAsync(
@@ -1890,14 +1892,27 @@ public sealed class RuntimeServer : IAsyncDisposable
                 parameters.IncludeReasoning,
                 parameters.IncludeToolCalls))
             .ToArray();
-        var result = new SessionHistoryRoundsReadResult(
-            messages,
-            page.OldestUserSequence,
-            page.HasOlder);
-        var payload = JsonSerializer.SerializeToElement(
-            result,
-            RuntimeJsonContext.Default.SessionHistoryRoundsReadResult);
-        return new JsonRpcResponse("2.0", request.Id, payload);
+        var oldest = page.OldestUserSequence;
+        var hasOlder = page.HasOlder;
+        while (true)
+        {
+            var result = new SessionHistoryRoundsReadResult(messages, oldest, hasOlder);
+            var payload = JsonSerializer.SerializeToElement(result, RuntimeJsonContext.Default.SessionHistoryRoundsReadResult);
+            var response = new JsonRpcResponse("2.0", request.Id, payload);
+            if (HistoryResponseFits(request, response)) { return response; }
+            var anchors = messages.Select((message, index) => (message, index)).Where(item => item.message.Role == "user").ToArray();
+            if (anchors.Length <= 1) { return response; }
+            messages = messages[anchors[anchors.Length / 2].index..];
+            oldest = messages[0].Sequence;
+            hasOlder = true;
+        }
+    }
+
+    private static bool HistoryResponseFits(JsonRpcRequest request, JsonRpcResponse response)
+    {
+        if (request.AcceptResponseChunks) { return true; }
+        var length = JsonSerializer.SerializeToUtf8Bytes(response, RuntimeJsonContext.Default.JsonRpcResponse).Length;
+        return length <= NamedPipeTransport.MaxControlMessageBytes - AuthenticatedFrameChannel.EnvelopeOverhead;
     }
 
     private async Task<JsonRpcResponse> CreateSessionCompactionResponseAsync(
@@ -2719,7 +2734,7 @@ public sealed class RuntimeServer : IAsyncDisposable
                         is { } statusChanged
                     && Enum.TryParse<RunStatus>(statusChanged.Status, ignoreCase: false, out var changedStatus))
                 {
-                    activeRun.SetWaiting(IsWaitingStatus(changedStatus));
+                    activeRun.SetWaiting(IsWaitingStatus(changedStatus) || statusChanged.Phase is "context-compacting" or "context-compacting-retry");
                     await runRepository.UpdateRunProgressAsync(
                         runId,
                         changedStatus,
@@ -3322,7 +3337,7 @@ public sealed class RuntimeServer : IAsyncDisposable
             MaxToolRounds = supportsStage5 ? _limits.MaxToolRounds : null,
             MaxToolCallsPerRound = supportsStage5 ? _limits.MaxToolCallsPerRound : null,
             MaxToolResultBytesPerInvocation = supportsStage5
-                ? _limits.MaxToolResultBytesPerInvocation ?? 4L * 1024 * 1024
+                ? _limits.MaxToolResultBytesPerInvocation
                 : null
         };
 

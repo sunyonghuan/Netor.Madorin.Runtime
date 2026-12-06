@@ -294,6 +294,20 @@ public sealed class ToolAttachmentRequestTests
     }
 
     [TestMethod]
+    [DataRow("text/plain; charset=utf-8")]
+    [DataRow("application/problem+json")]
+    public void TextAttachment_CountsDeliveredLengthOutsideInvokeJson(string contentType)
+    {
+        var blob = new BlobReference("id", 40_000, "hash", contentType, "run:test", DateTimeOffset.UtcNow);
+        var request = ProviderAdapterTestFactory.CreateRequest() with
+        {
+            Messages = [new(RuntimeProviderRoles.Tool, [new ToolResultContentBlock("call", "attach", true, [new BlobRefContentBlock(blob)])])]
+        };
+        var empty = request with { Messages = [new(RuntimeProviderRoles.Tool, [new ToolResultContentBlock("call", "attach", true, [])])] };
+        Assert.AreEqual(10_000, ProviderTokenEstimator.Estimate(request).InputTokens - ProviderTokenEstimator.Estimate(empty).InputTokens);
+    }
+
+    [TestMethod]
     public async Task LargeToolBlob_StaysOutsideInvokeJsonAndToolText()
     {
         var bytes = RandomNumberGenerator.GetBytes(2 * 1024 * 1024);

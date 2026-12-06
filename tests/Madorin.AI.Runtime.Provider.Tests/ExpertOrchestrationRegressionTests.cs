@@ -69,6 +69,28 @@ public sealed class ExpertOrchestrationRegressionTests
     }
 
     [TestMethod]
+    public async Task ChildToolLoop_CompactsForChildWindowAndKeepsTaskAndLastReceipt()
+    {
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('x', 7000), TestContext.CancellationToken);
+        fixture.Child.FileReadRounds = 3;
+        fixture.Child.ContextWindow = 5000;
+        await fixture.GrantChildReadsAsync(TestContext.CancellationToken);
+        await fixture.StartAsync(new ExpertContextPolicy("Summary", 60_000, 1, SummaryProviderId: "primary", SummaryModelId: "primary-model", TriggerMessageCount: 4));
+        var children = fixture.Child.Requests.ToArray();
+        Assert.HasCount(4, children);
+        Assert.IsTrue(children.All(request => ProviderTokenEstimator.Estimate(request).InputTokens <= 4500));
+        Assert.IsTrue(children.All(request => request.Messages[1].Content.OfType<TextContentBlock>().Any(block => block.Text == "review")));
+        Assert.IsNotEmpty(fixture.Primary.Requests);
+        Assert.IsTrue(fixture.Primary.Requests.All(request => request.AgentId == "session-compactor"));
+        var receipt = children[^1].Messages[^1].Content.OfType<ToolResultContentBlock>().Single();
+        Assert.AreEqual("read-3", receipt.CallId);
+        Assert.IsTrue(receipt.Success);
+        Assert.AreEqual(receipt.CallId, children[^1].Messages[^2].Content.OfType<ToolCallContentBlock>().Single().CallId);
+    }
+
+    [TestMethod]
     public async Task CreateIfMissing_CapabilitiesReuseExistingAgent_InBothRoutes()
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -381,11 +403,15 @@ public sealed class ExpertOrchestrationRegressionTests
         await using var fixture = await Fixture.CreateAsync();
         var events = await fixture.RunWithSummaryAsync(
             missingProvider ? "missing" : "child", "host-internal-model-id",
-            required: false, oversized: true);
+            required: false, oversized: true, policy: new ExpertContextPolicy(Strategy: "Summary", MaxTokens: 32_000,
+                TailMessageCount: 1, TriggerMessageCount: 2, SummaryProviderId: missingProvider ? "missing" : "child",
+                SummaryModelId: "host-internal-model-id"));
 
         Assert.IsTrue(events.Any(item => item.MessageType == MessageTypes.InvocationCompleted));
         Assert.HasCount(1, fixture.Primary.Requests);
         Assert.HasCount(0, fixture.Child.Requests);
+        Assert.IsTrue(fixture.Primary.Requests.Single().Messages.SelectMany(message => message.Content)
+            .OfType<TextContentBlock>().Any(block => block.Text == new string('x', 40_000)));
     }
 
     [TestMethod]
@@ -419,6 +445,88 @@ public sealed class ExpertOrchestrationRegressionTests
         Assert.HasCount(1, fixture.Primary.Requests);
         Assert.HasCount(1, fixture.Child.Requests);
         Assert.AreEqual("child-model", fixture.Child.Requests.Single().ModelId);
+    }
+
+    [TestMethod]
+    [DataRow(5, 32_000)]
+    [DataRow(100, 8_000)]
+    public async Task ToolRoundTrips_CompactWithinOneRunAndPublishTheActualNextRequestEstimate(int threshold, int budget)
+    {
+        var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(withTools: true, initialCatalog: new ToolCatalogSnapshot("0", "0", [descriptor]));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "document-fact:" + new string('d', 12_000));
+        fixture.Primary.FileReadRounds = 5;
+        var policy = new ExpertContextPolicy("Summary", budget, TailMessageCount: 1,
+            SummaryProviderId: "child", SummaryModelId: "child-model", SummaryRequired: true, TriggerMessageCount: threshold);
+        var events = await fixture.RunWithSummaryAsync("child", "child-model", true, false, policy);
+        Assert.IsTrue(events.Any(item => item.MessageType == MessageTypes.RunCompleted));
+        var requests = fixture.Primary.Requests.ToArray();
+        Assert.HasCount(6, requests);
+        Assert.IsNotEmpty(fixture.Child.Requests);
+        var cache = await fixture.ReadSummaryCacheAsync();
+        Assert.IsNotNull(cache);
+        Assert.IsGreaterThan(1L, cache.CoveredThroughSequence);
+        var samples = events.Where(item => item.MessageType is MessageTypes.ContextProjectionAdjusted or MessageTypes.ContextInputEstimated)
+            .Select(item => item.Payload.GetProperty("estimatedTokens").GetInt32()).ToArray();
+        Assert.IsTrue(events.Any(item => item.MessageType == MessageTypes.ContextInputEstimated));
+        Assert.IsTrue(events.Any(item => item.MessageType == MessageTypes.ContextProjectionAdjusted));
+        Assert.HasCount(requests.Length - 1, samples);
+        for (var index = 1; index < requests.Length; index++)
+        {
+            var request = requests[index];
+            Assert.AreEqual(requests[0].InvocationId, request.InvocationId);
+            Assert.IsTrue(request.HasIrreversibleToolSideEffects);
+            var call = request.Messages[^2].Content.OfType<ToolCallContentBlock>().Single();
+            var result = request.Messages[^1].Content.OfType<ToolResultContentBlock>().Single();
+            Assert.AreEqual($"read-{index}", call.CallId);
+            Assert.AreEqual(call.CallId, result.CallId);
+            Assert.IsTrue(result.Success, string.Join(" ", result.Content.OfType<TextContentBlock>().Select(text => text.Text)));
+            StringAssert.Contains(((TextContentBlock)result.Content[0]).Text, "document-fact");
+            Assert.AreEqual(ProviderTokenEstimator.Estimate(request).InputTokens, samples[index - 1]);
+            Assert.IsLessThanOrEqualTo(budget, samples[index - 1]);
+        }
+        Assert.IsTrue(samples.Zip(samples.Skip(1)).Any(pair => pair.Second < pair.First));
+    }
+
+    [TestMethod]
+    public async Task OversizedToolResult_WithUnavailableSummaryStopsBeforeTheNextModelRequest()
+    {
+        var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(withTools: true, initialCatalog: new ToolCatalogSnapshot("0", "0", [descriptor]));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('d', 12_000));
+        fixture.Primary.FileReadRounds = 1;
+        var policy = new ExpertContextPolicy("Summary", 2_000, TailMessageCount: 1, SummaryProviderId: "missing",
+            SummaryModelId: "missing-model", TriggerMessageCount: 100);
+        var events = await fixture.RunWithSummaryAsync("missing", "missing-model", false, false, policy);
+        Assert.HasCount(1, fixture.Primary.Requests);
+        Assert.IsNull(await fixture.ReadSummaryCacheAsync());
+        var failed = Assert.ContainsSingle(events.Where(item => item.MessageType == MessageTypes.RunFailed));
+        Assert.AreEqual("context_budget_exhausted", failed.Payload.Deserialize(RuntimeJsonContext.Default.RunFailedEvent)!.Error.Code);
+    }
+
+    [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task Summary_AllUncoveredMessagesSurviveCacheReuseAndOptionalSummaryFailure(bool warm, bool failSummary)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.RunWithSummaryAsync("child", "child-model", true, true);
+        var before = await fixture.ReadSummaryCacheAsync();
+        var facts = Enumerable.Range(1, 12).Select(index => $"unique-pending-fact-{index:D2}").ToArray();
+        await fixture.AppendUncoveredAsync(facts);
+        if (failSummary)
+        {
+            fixture.Child.Failure = new RuntimeError("bad_summary", "provider", "unavailable", false, null, "diag");
+        }
+        await fixture.ContinueSummarySessionAsync("latest input", "primary-model", warm, policy: new ExpertContextPolicy(
+            "Summary", MaxTokens: 20_000, TailMessageCount: 1, SummaryProviderId: "child", SummaryModelId: "child-model",
+            TriggerMessageCount: failSummary ? 4 : 30));
+        var text = string.Join("\n", fixture.Primary.Requests.Last().Messages.SelectMany(message => message.Content)
+            .OfType<TextContentBlock>().Select(block => block.Text));
+        foreach (var fact in facts) { StringAssert.Contains(text, fact); }
+        StringAssert.Contains(text, "task-42");
+        Assert.AreEqual(before!.ProjectionRevision, (await fixture.ReadSummaryCacheAsync())!.ProjectionRevision);
+        Assert.HasCount(failSummary ? 2 : 1, fixture.Child.Requests);
     }
 
     [TestMethod]
@@ -530,6 +638,118 @@ public sealed class ExpertOrchestrationRegressionTests
         StringAssert.Contains(data, "task-42");
     }
 
+    [TestMethod]
+    public async Task AutomaticSummary_ShorterTailResummarizesEveryNewlyCoveredFact()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.RunWithSummaryAsync("child", "child-model", false, false);
+        await fixture.AppendUncoveredAsync(new string('x', 12_000), "marker-cut-a", "marker-cut-b");
+        fixture.Primary.Estimate = request => request.Messages.Any(StrictConversationSummarizer.IsValidatedSummary)
+            && request.Messages.Any(message => message.Content.OfType<TextContentBlock>().Any(block => block.Text == "marker-cut-b"))
+                ? 3000 : ProviderTokenEstimator.Estimate(request).InputTokens!.Value;
+        await fixture.ContinueSummarySessionAsync("keep-current-task", policy: new ExpertContextPolicy("Summary", 2000, 3,
+            SummaryProviderId: "child", SummaryModelId: "child-model", SummaryRequired: true));
+        var summaries = fixture.Child.Requests.ToArray();
+        Assert.HasCount(2, summaries);
+        var second = ((TextContentBlock)summaries[1].Messages[1].Content[0]).Text;
+        StringAssert.Contains(second, "task-42");
+        StringAssert.Contains(second, "marker-cut-a");
+        StringAssert.Contains(second, "marker-cut-b");
+        Assert.DoesNotContain("keep-current-task", second, StringComparison.Ordinal);
+        var last = fixture.Primary.Requests.Last();
+        Assert.IsTrue(StrictConversationSummarizer.IsValidatedSummary(last.Messages[^2]));
+        Assert.AreEqual("keep-current-task", ((TextContentBlock)last.Messages[^1].Content[0]).Text);
+    }
+
+    [TestMethod]
+    public async Task AutomaticSummary_OverBudgetFailureUsesSafeWindowAndRetriesOriginalFacts()
+    {
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "receipt", TestContext.CancellationToken);
+        fixture.Child.RetryableFailures = 3;
+        fixture.Primary.FileReadRounds = 1;
+        fixture.Primary.BeforeOutput = token => Task.Delay(1100, token);
+        var events = await fixture.RunWithSummaryAsync("child", "child-model", false, true,
+            new ExpertContextPolicy("Summary", 2000, 1, SummaryProviderId: "child", SummaryModelId: "child-model", TriggerMessageCount: 30));
+        Assert.AreEqual(MessageTypes.RunCompleted, events[^1].MessageType);
+        var first = fixture.Primary.Requests.First();
+        Assert.AreEqual("hello", ((TextContentBlock)first.Messages[^1].Content[0]).Text);
+        Assert.IsTrue(fixture.Primary.Requests.All(request => ProviderTokenEstimator.Estimate(request).InputTokens <= 2000));
+        Assert.IsGreaterThanOrEqualTo(4, fixture.Child.Requests.Count);
+        StringAssert.Contains(((TextContentBlock)fixture.Child.Requests.Last().Messages[1].Content[0]).Text, new string('x', 100));
+        Assert.IsNotNull(await fixture.ReadSummaryCacheAsync());
+        Assert.ContainsSingle(await fixture.ReadToolResultsAsync());
+    }
+
+    [TestMethod]
+    public async Task AutomaticSummary_PublishesBeforeBlockedRequestAndCancelsWithoutWritingCache()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        fixture.Child.BeforeOutput = token => Task.Delay(Timeout.InfiniteTimeSpan, token);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stages = new List<string>();
+        var run = fixture.RunWithSummaryAsync("child", "child-model", false, true, observe: item =>
+        {
+            if (item.MessageType != MessageTypes.RunStatusChanged) { return; }
+            var phase = item.Payload.GetProperty("phase").GetString()!;
+            stages.Add(phase);
+            if (phase == "context-compacting") { started.TrySetResult(); }
+        }, ct: stop.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        Assert.IsFalse(run.IsCompleted);
+        Assert.IsEmpty(fixture.Primary.Requests);
+        await stop.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => run);
+        Assert.IsTrue(stages is ["context-compacting", "context-compaction-cancelled"]);
+        Assert.IsNull(await fixture.ReadSummaryCacheAsync());
+    }
+
+    [TestMethod]
+    public async Task AutomaticSummary_TransientFailuresDeferThenResumeSameToolLoop()
+    {
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('x', 8000), TestContext.CancellationToken);
+        fixture.Child.RetryableFailures = 3;
+        fixture.Primary.FileReadRounds = 3;
+        fixture.Primary.BeforeOutput = token => fixture.Primary.Requests.Count == 2 ? Task.Delay(1150, token) : Task.CompletedTask;
+        var policy = new ExpertContextPolicy("Summary", 60_000, 1, SummaryProviderId: "child", SummaryModelId: "child-model", TriggerMessageCount: 2);
+        var events = await fixture.RunWithSummaryAsync("child", "child-model", false, true, policy);
+        var phases = events.Where(item => item.MessageType == MessageTypes.RunStatusChanged).Select(item => item.Payload).ToArray();
+        Assert.IsTrue(phases.Any(item => item.GetProperty("phase").GetString() == "context-compaction-deferred"));
+        Assert.IsTrue(phases.Where(item => item.GetProperty("phase").GetString() == "context-compacting-retry")
+            .Select(item => item.GetProperty("completedUnits").GetInt32()).ToArray() is [2, 3]);
+        Assert.IsTrue(phases.Any(item => item.GetProperty("phase").GetString() == "context-compaction-completed"));
+        Assert.AreEqual(MessageTypes.RunCompleted, events[^1].MessageType);
+        Assert.HasCount(4, fixture.Primary.Requests);
+        Assert.HasCount(1, fixture.Primary.Requests.Select(item => item.InvocationId).Distinct().ToArray());
+        Assert.HasCount(4, fixture.Primary.Requests.Select(item => item.InternalRequestId).Distinct().ToArray());
+        var recorded = await fixture.ReadToolResultsAsync();
+        Assert.IsTrue(recorded.Select(item => item.CallId).ToArray() is ["read-1", "read-2", "read-3"]);
+        Assert.IsTrue(recorded.All(item => item.Success));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task AutomaticSummary_ToolLimitPreservesSuccessfulReceipts(bool explicitQuota)
+    {
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]),
+            explicitQuota ? new RuntimeLimits(MaxToolResultBytesPerInvocation: 1) : null);
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('x', 60_000), TestContext.CancellationToken);
+        fixture.Primary.FileReadRounds = 72;
+        var policy = new ExpertContextPolicy("Summary", 80_000, 1, SummaryProviderId: "child", SummaryModelId: "child-model", TriggerMessageCount: 6);
+        var events = await fixture.RunWithSummaryAsync("child", "child-model", true, false, policy);
+        Assert.AreEqual(explicitQuota ? MessageTypes.RunFailed : MessageTypes.RunCompleted, events[^1].MessageType);
+        var results = await fixture.ReadToolResultsAsync();
+        Assert.HasCount(explicitQuota ? 1 : 72, results);
+        Assert.HasCount(results.Length, results.Select(item => item.CallId).Distinct().ToArray());
+        Assert.IsTrue(results.All(item => item.Success));
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         public string Root { get; } = Path.Combine(Path.GetTempPath(), "expert-regression-" + Guid.NewGuid().ToString("N"));
@@ -549,7 +769,7 @@ public sealed class ExpertOrchestrationRegressionTests
         private ConversationStore _store = null!;
         public int ScanCount { get; private set; }
 
-        public static async Task<Fixture> CreateAsync(bool withTools = false, ToolCatalogSnapshot? initialCatalog = null)
+        public static async Task<Fixture> CreateAsync(bool withTools = false, ToolCatalogSnapshot? initialCatalog = null, RuntimeLimits? limits = null)
         {
             var fixture = new Fixture();
             Directory.CreateDirectory(fixture.Root);
@@ -564,7 +784,7 @@ public sealed class ExpertOrchestrationRegressionTests
                 fixture._intents = new SqliteToolIntentRepository(fixture._connection);
                 fixture._gateway = new ToolGateway(catalog, validator,
                     new ToolAuthorizationService(fixture._intents, RuntimeToolPolicy.CreateRestricted(fixture.Root)),
-                    [], fixture._intents, fixture._outbox);
+                    [new BuiltinFsToolExecutor()], fixture._intents, fixture._outbox);
             }
             fixture._store = new ConversationStore(fixture.Root, new ConversationStoreOptions
             {
@@ -580,43 +800,55 @@ public sealed class ExpertOrchestrationRegressionTests
             fixture.Orchestrator = new ExpertModeOrchestrator(fixture.Primary,
                 fixture._store, new SqliteSessionRepository(fixture._connection),
                 fixture._outbox, fixture.Root, toolGateway: fixture._gateway,
-                toolCatalogSnapshot: initialCatalog,
+                toolCatalogSnapshot: initialCatalog, runtimeLimits: limits,
                 liveCatalogProvider: initialCatalog is not null || catalog is null ? null : catalog.CaptureSnapshot,
                 agentJobCoordinator: fixture.Jobs,
                 providerResolver: id => id == "child" ? fixture.Child : throw new InvalidOperationException(id));
             return fixture;
         }
 
-        public async Task StartAsync()
+        public async Task StartAsync(ExpertContextPolicy? contextPolicy = null)
         {
             var request = new NewSessionRunRequest("s", "r", RuntimeMode.Expert,
-                new NextTurnSelection(1, RuntimeMode.Expert, new("primary", "primary-model"), Options),
+                new NextTurnSelection(1, RuntimeMode.Expert, new("primary", "primary-model"), Options with { ContextPolicy = contextPolicy }),
                 [new TextContentBlock("@rEVIEWER review")]);
             await using var events = Orchestrator.RunAsync("r", "s", request, "runtime").GetAsyncEnumerator();
             Assert.IsTrue(await events.MoveNextAsync());
         }
 
+        public async Task GrantChildReadsAsync(CancellationToken ct)
+        {
+            var service = new ToolAuthorizationService(_intents!, RuntimeToolPolicy.CreateRestricted(Root));
+            var grant = new ToolGrant("root", "r", Root, [Root], [], false, false, false, [], false, new NetworkPolicy(),
+                DateTimeOffset.UtcNow.AddHours(1), true, ["Reviewer"], AllowedToolIds: [BuiltinToolRegistry.FileReadToolId],
+                MaximumRisk: ToolRiskLevel.SensitiveRead, AgentId: "primary");
+            await service.SaveGrantAsync(grant, ct: ct);
+            await service.SaveGrantAsync(grant with { GrantId = "child", AgentId = "Reviewer", ParentGrantId = "root", RootGrantId = "root",
+                AllowDelegation = false, DelegatedAgentIds = [], DelegationChain = ["root"] }, ct: ct);
+        }
+
         public async Task<List<RuntimeEventEnvelope>> RunWithSummaryAsync(
-            string summaryProvider, string summaryModel, bool required, bool oversized)
+            string summaryProvider, string summaryModel, bool required, bool oversized, ExpertContextPolicy? policy = null,
+            Action<RuntimeEventEnvelope>? observe = null, CancellationToken ct = default)
         {
             var repository = new SqliteSessionRepository(_connection);
             var sessionId = await repository.CreateSessionAsync(
-                RuntimeMode.Expert, "summary-session", TimeSpan.FromHours(1));
+                RuntimeMode.Expert, "summary-session", TimeSpan.FromHours(1), ct);
             _summarySessionId = sessionId;
-            var runId = await repository.CreateRunAsync(sessionId, "summary-run", TimeSpan.FromHours(1));
-            await repository.TransitionRunStatusAsync(runId, RunStatus.Accepted, RunStatus.Preparing);
-            await repository.TransitionRunStatusAsync(runId, RunStatus.Preparing, RunStatus.Running);
+            var runId = await repository.CreateRunAsync(sessionId, "summary-run", TimeSpan.FromHours(1), ct);
+            await repository.TransitionRunStatusAsync(runId, RunStatus.Accepted, RunStatus.Preparing, ct);
+            await repository.TransitionRunStatusAsync(runId, RunStatus.Preparing, RunStatus.Running, ct);
             if (oversized)
             {
                 await new ConversationStore(Root).AppendMessageAsync(sessionId,
                     new ConversationMessageDraft("previous", "primary", "user",
                         JsonSerializer.SerializeToElement<ContentBlock[]>(
                             [new TextContentBlock(new string('x', 40_000))],
-                            RuntimeJsonContext.Default.ContentBlockArray), DateTimeOffset.UtcNow));
+                            RuntimeJsonContext.Default.ContentBlockArray), DateTimeOffset.UtcNow), ct);
             }
             var options = Options with
             {
-                ContextPolicy = new ExpertContextPolicy(Strategy: "Summary", MaxTokens: 2_000,
+                ContextPolicy = policy ?? new ExpertContextPolicy(Strategy: "Summary", MaxTokens: 2_000,
                     TailMessageCount: 1,
                     SummaryProviderId: summaryProvider, SummaryModelId: summaryModel,
                     SummaryRequired: required)
@@ -625,15 +857,30 @@ public sealed class ExpertOrchestrationRegressionTests
                 new NextTurnSelection(1, RuntimeMode.Expert, new("primary", "primary-model"), options),
                 [new TextContentBlock("hello")]);
             var events = new List<RuntimeEventEnvelope>();
-            await foreach (var item in Orchestrator.RunAsync(runId, sessionId, request, "runtime"))
+            await foreach (var item in Orchestrator.RunAsync(runId, sessionId, request, "runtime", ct))
             {
                 events.Add(item);
+                observe?.Invoke(item);
             }
             return events;
         }
 
         public Task<ConversationCompactCacheV1?> ReadSummaryCacheAsync() =>
             new ConversationStore(Root).ReadCompactCacheAsync(_summarySessionId!);
+
+        public async Task<ToolResultContentBlock[]> ReadToolResultsAsync() => (await _store.ReadCompactionSourceAsync(_summarySessionId!)).Records
+            .Where(record => record.Role == RuntimeProviderRoles.Tool).SelectMany(record => SummaryProjectionResolver.ToMessage(record).Content)
+            .OfType<ToolResultContentBlock>().ToArray();
+
+        public async Task AppendUncoveredAsync(params string[] messages)
+        {
+            foreach (var text in messages)
+            {
+                await _store.AppendMessageAsync(_summarySessionId!, new ConversationMessageDraft("another-turn", "primary", "assistant",
+                    JsonSerializer.SerializeToElement<ContentBlock[]>([new TextContentBlock(text)],
+                        RuntimeJsonContext.Default.ContentBlockArray), DateTimeOffset.UtcNow));
+            }
+        }
 
         public async Task<List<RuntimeEventEnvelope>> RunWithoutContextPolicyAsync()
         {
@@ -656,7 +903,7 @@ public sealed class ExpertOrchestrationRegressionTests
         }
 
         public async Task ContinueSummarySessionAsync(string text, string modelId = "replacement-model", bool reuseStore = false,
-            string? prompt = null, ToolCatalogSnapshot? catalog = null)
+            string? prompt = null, ToolCatalogSnapshot? catalog = null, ExpertContextPolicy? policy = null)
         {
             var repository = new SqliteSessionRepository(_connection);
             var sessionId = _summarySessionId!;
@@ -664,9 +911,10 @@ public sealed class ExpertOrchestrationRegressionTests
             await repository.TransitionRunStatusAsync(runId, RunStatus.Accepted, RunStatus.Preparing);
             await repository.TransitionRunStatusAsync(runId, RunStatus.Preparing, RunStatus.Running);
             var reopened = new ExpertModeOrchestrator(Primary, reuseStore ? _store : new ConversationStore(Root), repository,
-                _outbox, Root, toolGateway: _gateway, toolCatalogSnapshot: catalog, agentJobCoordinator: Jobs);
+                _outbox, Root, toolGateway: _gateway, toolCatalogSnapshot: catalog, agentJobCoordinator: Jobs,
+                providerResolver: id => id == "child" ? Child : Primary);
             var options = Options with { Agent = Options.Agent with { SystemPrompt = prompt ?? Options.Agent.SystemPrompt },
-                ContextPolicy = new ExpertContextPolicy(MaxTokens: 2000, TailMessageCount: 1) };
+                ContextPolicy = policy ?? new ExpertContextPolicy(MaxTokens: 2000, TailMessageCount: 1) };
             var request = new NewSessionRunRequest("s", "r", RuntimeMode.Expert,
                 new NextTurnSelection(1, RuntimeMode.Expert, new("primary", modelId), options, ToolCatalogVersion: catalog?.EffectiveVersion ?? "0"),
                 [new TextContentBlock(text)]);
@@ -705,11 +953,25 @@ public sealed class ExpertOrchestrationRegressionTests
         public IReadOnlyList<ProviderModel> Models => [new(id + "-model", id, ContextWindow: ContextWindow)];
         public System.Collections.Concurrent.ConcurrentQueue<RuntimeProviderRequest> Requests { get; } = new();
         public Func<CancellationToken, Task>? BeforeOutput { get; set; }
+        public int FileReadRounds { get; set; }
+        public int RetryableFailures { get; set; }
+        public Func<RuntimeProviderRequest, int>? Estimate { get; set; }
+        public ValueTask<ProviderTokenEstimate> EstimateTokensAsync(RuntimeProviderRequest request, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(Estimate is null ? ProviderTokenEstimator.Estimate(request)
+                : new ProviderTokenEstimate(Estimate(request), null, ProviderUsageAccuracy.Estimated));
+        }
         public Task ValidateCapabilitiesAsync(ContentBlock[] input, CancellationToken ct = default) => Task.CompletedTask;
         public async IAsyncEnumerable<RuntimeProviderEvent> CompleteStreamingAsync(
             RuntimeProviderRequest request, [EnumeratorCancellation] CancellationToken ct = default)
         {
             Requests.Enqueue(request);
+            if (Requests.Count <= RetryableFailures)
+            {
+                yield return new InvocationFailedProviderEvent(request.InvocationId, new("ServerError", "provider", "Temporary failure", true, null, "test"));
+                yield break;
+            }
             if (Failure is { } failure)
             {
                 yield return new InvocationFailedProviderEvent(request.InvocationId, failure);
@@ -719,6 +981,14 @@ public sealed class ExpertOrchestrationRegressionTests
             if (BeforeOutput is not null)
             {
                 await BeforeOutput(ct);
+            }
+            if (request.AgentId != "session-compactor" && Requests.Count <= FileReadRounds)
+            {
+                var tool = BuiltinToolRegistry.FileReadToolId;
+                yield return new ToolCallCompleteProviderEvent(request.InvocationId, $"read-{Requests.Count}", tool, tool,
+                    """{"path":"notes.txt","encoding":"utf-8"}""");
+                yield return new InvocationCompletedProviderEvent(request.InvocationId, "tool_calls");
+                yield break;
             }
             yield return new TextDeltaProviderEvent(request.InvocationId,
                 request.AgentId == "session-compactor" ? SummaryProjectionTests.ValidJson : "review done");

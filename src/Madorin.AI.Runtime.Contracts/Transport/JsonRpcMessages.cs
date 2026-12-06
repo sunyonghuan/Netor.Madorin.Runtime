@@ -8,7 +8,11 @@ public sealed record JsonRpcRequest(
     string JsonRpc,
     long Id,
     string Method,
-    JsonElement? Params = null);
+    JsonElement? Params = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AcceptResponseChunks { get; init; }
+}
 
 public sealed record JsonRpcResponse(
     [property: JsonPropertyName("jsonrpc")]

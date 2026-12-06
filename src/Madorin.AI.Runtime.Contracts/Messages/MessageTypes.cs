@@ -30,6 +30,7 @@ public static class MessageTypes
     public const string ToolCallCompleted = "tool.call.completed";
     public const string UsageUpdated = "usage.updated";
     public const string ContextProjectionAdjusted = "context.projection.adjusted";
+    public const string ContextInputEstimated = "context.input.estimated";
     public const string ProviderProjectionAdjusted = "provider.projection.adjusted";
     public const string RunCompleted = "run.completed";
     public const string RunFailed = "run.failed";

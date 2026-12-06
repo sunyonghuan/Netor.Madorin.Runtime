@@ -12,7 +12,7 @@ using Madorin.AI.Runtime.Transport.NamedPipes;
 
 namespace Madorin.AI.Runtime.Client;
 
-public sealed class RuntimeClient : IRuntimeClient
+public sealed partial class RuntimeClient : IRuntimeClient
 {
     private readonly RuntimeClientOptions _options;
     private readonly SemaphoreSlim _stateGate = new(1, 1);
@@ -40,9 +40,11 @@ public sealed class RuntimeClient : IRuntimeClient
     private RuntimeCapabilities? _negotiatedCapabilities;
     private bool _forceOwnedProcessShutdown;
     private Exception? _terminalFailure;
+    private readonly object _failureGate = new();
+    private Task _failureCleanup = Task.CompletedTask;
     private long _controlGeneration;
     private int _disposed;
-    private readonly TaskCompletionSource<object?> _completion =
+    private TaskCompletionSource<object?> _completion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public RuntimeClient(RuntimeClientOptions options)
@@ -439,7 +441,7 @@ public sealed class RuntimeClient : IRuntimeClient
 
     public RuntimeClientState State { get; private set; }
 
-    public Task Completion => _completion.Task;
+    public Task Completion => Volatile.Read(ref _completion).Task;
 
     public DateTimeOffset? LastConnectedAt { get; private set; }
 
@@ -495,8 +497,37 @@ public sealed class RuntimeClient : IRuntimeClient
         await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            State = RuntimeClientState.Reconnecting;
+            Task cleanup;
+            lock (_failureGate)
+            {
+                State = RuntimeClientState.Reconnecting;
+                Interlocked.Increment(ref _controlGeneration);
+                cleanup = _failureCleanup;
+            }
+            await cleanup.ConfigureAwait(false);
+            if (_lifecycleCancellation is { } heartbeatStop)
+            {
+                await heartbeatStop.CancelAsync().ConfigureAwait(false);
+                if (_heartbeatTask is not null) { await _heartbeatTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+                heartbeatStop.Dispose();
+                _lifecycleCancellation = null;
+                _heartbeatTask = null;
+            }
             await DisposeTransportAsync().ConfigureAwait(false);
+            lock (_failureGate)
+            {
+                if (_terminalFailure is not null)
+                {
+                    if (_terminalFailure is not (IOException or ObjectDisposedException or TimeoutException or RuntimeClientConnectionException { IsRetryable: true })
+                        || _ownedProcess is { } process && HasExited(process))
+                    {
+                        State = RuntimeClientState.Faulted;
+                        ThrowIfTerminalFailure();
+                    }
+                    Volatile.Write(ref _completion, new(TaskCreationOptions.RunContinuationsAsynchronously));
+                    Volatile.Write(ref _terminalFailure, null);
+                }
+            }
             var deadline = DateTimeOffset.UtcNow + _options.ResolvedReconnectWindow;
             Exception? lastError = null;
             while (!cancellationToken.IsCancellationRequested
@@ -504,7 +535,7 @@ public sealed class RuntimeClient : IRuntimeClient
             {
                 try
                 {
-                    await ConnectCoreAsync(startHeartbeat: false, cancellationToken)
+                    await ConnectCoreAsync(startHeartbeat: true, cancellationToken)
                         .ConfigureAwait(false);
                     return;
                 }
@@ -684,7 +715,10 @@ public sealed class RuntimeClient : IRuntimeClient
             _eventPipeName = _options.EventPipeName ?? initializeResponse.EventChannelAddress;
             try
             {
-                await ConnectEventChannelAsync(_eventPipeName, connectToken).ConfigureAwait(false);
+                if (!_historyReader)
+                {
+                    await ConnectEventChannelAsync(_eventPipeName, connectToken).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1168,11 +1202,18 @@ public sealed class RuntimeClient : IRuntimeClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(parameters);
-        return await SendControlRequestAsync(
-            MessageTypes.SessionHistoryRead,
-            parameters,
-            RuntimeJsonContext.Default.SessionHistoryReadResult,
-            cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            try
+            {
+                return await SendControlRequestAsync(MessageTypes.SessionHistoryRead, parameters,
+                    RuntimeJsonContext.Default.SessionHistoryReadResult, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex) when (parameters.PageSize > 1 && IsResponseTooLarge(ex))
+            {
+                parameters = parameters with { PageSize = Math.Max(1, parameters.PageSize / 2) };
+            }
+        }
     }
 
     public async ValueTask<SessionHistoryRoundsReadResult> ReadSessionHistoryRoundsAsync(
@@ -1182,11 +1223,22 @@ public sealed class RuntimeClient : IRuntimeClient
         ArgumentNullException.ThrowIfNull(parameters);
         try
         {
-            return await SendControlRequestAsync(
-                MessageTypes.SessionHistoryRoundsRead,
-                parameters,
-                RuntimeJsonContext.Default.SessionHistoryRoundsReadResult,
-                cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                try
+                {
+                    return await SendControlRequestAsync(MessageTypes.SessionHistoryRoundsRead, parameters,
+                        RuntimeJsonContext.Default.SessionHistoryRoundsReadResult, cancellationToken).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException ex) when (parameters.RoundCount > 1 && IsResponseTooLarge(ex))
+                {
+                    parameters = parameters with { RoundCount = Math.Max(1, parameters.RoundCount / 2) };
+                }
+                catch (InvalidOperationException ex) when (IsResponseTooLarge(ex))
+                {
+                    return await ReadRoundFromMessagePagesAsync(parameters, cancellationToken).ConfigureAwait(false);
+                }
+            }
         }
         catch (InvalidOperationException ex)
             when (ex.Message.Contains("Runtime RPC failed (-32601)", StringComparison.Ordinal))
@@ -1195,6 +1247,9 @@ public sealed class RuntimeClient : IRuntimeClient
                 "This Runtime does not support round-based history pages.", ex);
         }
     }
+
+    private static bool IsResponseTooLarge(InvalidOperationException error) =>
+        error.Message.Contains("Runtime RPC failed (-32099)", StringComparison.Ordinal);
 
     public ValueTask<SessionCompactionResultDto> CompactSessionAsync(
         SessionCompactionRequest request,
@@ -1302,8 +1357,20 @@ public sealed class RuntimeClient : IRuntimeClient
             throw new InvalidOperationException("The Runtime client is not connected.");
         }
 
+        var generation = Interlocked.Read(ref _controlGeneration);
+        var readingHistory = method is MessageTypes.SessionHistoryRead or MessageTypes.SessionHistoryRoundsRead;
+        if (readingHistory && !_historyReader && _negotiatedCapabilities?.HistoryResponseChunks != true)
+        {
+            return await ReadOnIsolatedControlAsync(method, parameters, cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
+            if (readingHistory)
+            {
+                return await controlChannel.SendRequestAcceptingChunksAsync(method, parameters, cancellationToken).ConfigureAwait(false);
+            }
+
             return await controlChannel.SendRequestAsync(method, parameters, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1312,7 +1379,7 @@ public sealed class RuntimeClient : IRuntimeClient
         }
         catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
         {
-            await FailClientAsync(ex).ConfigureAwait(false);
+            await FailClientAsync(ex, generation).ConfigureAwait(false);
             throw new RuntimeClientConnectionException(
                 "The Runtime connection closed while sending '" + method + "'.",
                 ex)
@@ -1353,7 +1420,6 @@ public sealed class RuntimeClient : IRuntimeClient
         }
         catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
         {
-            await FailClientAsync(ex).ConfigureAwait(false);
             throw new RuntimeClientConnectionException(
                 $"The Runtime connection closed while sending '{method}'.",
                 ex)
@@ -1599,21 +1665,23 @@ public sealed class RuntimeClient : IRuntimeClient
             return;
         }
 
-        await FailClientAsync(error).ConfigureAwait(false);
+        await FailClientAsync(error, generation).ConfigureAwait(false);
     }
 
-    private async Task FailClientAsync(Exception failure)
+    private async Task FailClientAsync(Exception failure, long? generation = null)
     {
         failure = NormalizeLifecycleFailure(failure);
-        if (Interlocked.CompareExchange(ref _terminalFailure, failure, null) is not null)
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_failureGate)
         {
-            return;
+            if (generation.HasValue && (generation != Interlocked.Read(ref _controlGeneration) || State != RuntimeClientState.Connected)
+                || Interlocked.CompareExchange(ref _terminalFailure, failure, null) is not null) { return; }
+            _failureCleanup = settled.Task;
+            State = RuntimeClientState.Faulted;
+            _instanceBinding = null;
+            _negotiatedCapabilities = null;
+            _completion.TrySetException(failure);
         }
-
-        State = RuntimeClientState.Faulted;
-        _instanceBinding = null;
-        _negotiatedCapabilities = null;
-        _completion.TrySetException(failure);
         if (_lifecycleCancellation is not null)
         {
             try
@@ -1633,6 +1701,7 @@ public sealed class RuntimeClient : IRuntimeClient
         {
             // The original lifecycle failure is the observable error.
         }
+        finally { settled.TrySetResult(); }
     }
 
     private Exception NormalizeLifecycleFailure(Exception failure)
@@ -1731,6 +1800,7 @@ public sealed class RuntimeClient : IRuntimeClient
         using var timer = new PeriodicTimer(interval);
         while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
         {
+            var generation = Interlocked.Read(ref _controlGeneration);
             try
             {
                 await HeartbeatAsync(cancellationToken).ConfigureAwait(false);
@@ -1749,7 +1819,7 @@ public sealed class RuntimeClient : IRuntimeClient
                 or TimeoutException)
             {
                 ConsecutiveFailures++;
-                await FailClientAsync(ex).ConfigureAwait(false);
+                await FailClientAsync(ex, generation).ConfigureAwait(false);
                 break;
             }
         }

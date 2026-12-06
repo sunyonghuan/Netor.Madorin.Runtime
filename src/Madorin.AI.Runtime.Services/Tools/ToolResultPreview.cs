@@ -1,5 +1,6 @@
 using System.Text;
 using Madorin.AI.Runtime.Contracts;
+using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Tools.Abstractions;
 
 namespace Madorin.AI.Runtime.Services.Tools;
@@ -13,12 +14,16 @@ public static class ToolResultPreview
     /// <summary>
     /// 附件保留原始引用；普通过大文本结果生成有界预览。
     /// </summary>
+    public static Task<ToolResultContentBlock> MaterializeAsync(
+        ToolResultContentBlock result, bool supportsFileBlobs, IToolResultBlobStore? blobStore, int maxInlineBytes,
+        CancellationToken ct = default) => MaterializeAsync(result, supportsFileBlobs, blobStore, maxInlineBytes, null, ct);
+
     public static async Task<ToolResultContentBlock> MaterializeAsync(
         ToolResultContentBlock result,
         bool supportsFileBlobs,
         IToolResultBlobStore? blobStore,
         int maxInlineBytes,
-        CancellationToken ct = default)
+        string? runId, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(result);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxInlineBytes, 1);
@@ -32,16 +37,21 @@ public static class ToolResultPreview
                     content.Add(blob);
                     break;
                 case ToolResultContentBlock nested:
-                    content.Add(await MaterializeAsync(nested, supportsFileBlobs, blobStore, maxInlineBytes, ct)
+                    content.Add(await MaterializeAsync(nested, supportsFileBlobs, blobStore, maxInlineBytes, runId, ct)
                         .ConfigureAwait(false));
                     break;
                 case TextContentBlock text when Encoding.UTF8.GetByteCount(text.Text) > maxInlineBytes:
-                    content.Add(new TextContentBlock(FitUtf8(text.Text, maxInlineBytes, text.Text.Length)));
+                    var totalBytes = Encoding.UTF8.GetByteCount(text.Text);
+                    string? blobId = null;
+                    if (blobStore is not null && runId is not null)
+                    {
+                        var stored = await blobStore.StoreAsync(runId, Encoding.UTF8.GetBytes(text.Text), "text/plain; charset=utf-8",
+                            "run", DateTimeOffset.UtcNow.AddDays(7), ct).ConfigureAwait(false);
+                        blobId = stored.BlobId;
+                    }
+                    content.Add(new TextContentBlock(FitUtf8(text.Text, maxInlineBytes, totalBytes, blobId)));
                     break;
-                case BlobRefContentBlock blob when !IsTextual(blob.Blob.ContentType):
-                    content.Add(blob);
-                    break;
-                case BlobRefContentBlock blob when IsTextual(blob.Blob.ContentType):
+                case BlobRefContentBlock blob when ProviderTokenEstimator.IsTextualContentType(blob.Blob.ContentType):
                     content.Add(new TextContentBlock(
                         await ReadTextPreviewAsync(blob.Blob, blobStore, maxInlineBytes, ct)
                             .ConfigureAwait(false)));
@@ -63,7 +73,7 @@ public static class ToolResultPreview
     {
         if (blobStore is null)
         {
-            return DescribeUntypedBlob(reference);
+            return TrimToUtf8Bytes(DescribeUntypedBlob(reference), maxInlineBytes);
         }
 
         ReadOnlyMemory<byte> bytes;
@@ -73,23 +83,25 @@ public static class ToolResultPreview
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            return $"[Tool result is stored as blob {reference.BlobId} ({reference.Length} bytes) but could not be read: {ex.Message}]";
+            return TrimToUtf8Bytes($"[Tool result is stored as blob {reference.BlobId} ({reference.Length} bytes) but could not be read: {ex.Message}]", maxInlineBytes);
         }
 
         var text = Encoding.UTF8.GetString(bytes.Span);
-        return FitUtf8(text, maxInlineBytes, reference.Length);
+        return FitUtf8(text, maxInlineBytes, reference.Length, reference.BlobId);
     }
 
-    private static string FitUtf8(string text, int maxInlineBytes, long totalBytes)
+    private static string FitUtf8(string text, int maxInlineBytes, long totalBytes, string? blobId = null)
     {
         if (Encoding.UTF8.GetByteCount(text) <= maxInlineBytes && totalBytes <= maxInlineBytes)
         {
             return text;
         }
 
-        var notice = $"\n[truncated: showing the first {maxInlineBytes} bytes of {totalBytes} bytes. The complete tool result is stored as a blob.]";
+        var notice = blobId is null ? $"\n[truncated: inline tool result, {totalBytes} bytes total.]"
+            : $"\n[truncated: {totalBytes} bytes total. The complete tool result is stored as a blob: {blobId}.]";
         var noticeBytes = Encoding.UTF8.GetByteCount(notice);
-        var budget = Math.Max(0, maxInlineBytes - noticeBytes);
+        if (noticeBytes > maxInlineBytes) { return TrimToUtf8Bytes("[truncated]", maxInlineBytes); }
+        var budget = maxInlineBytes - noticeBytes;
         var kept = TrimToUtf8Bytes(text, budget);
         return kept + notice;
     }
@@ -138,19 +150,4 @@ public static class ToolResultPreview
     private static string DescribeUntypedBlob(BlobReference reference) =>
         $"[Tool result stored as blob {reference.BlobId}, content type {reference.ContentType}, {reference.Length} bytes. This provider cannot read the blob.]";
 
-    private static bool IsTextual(string contentType)
-    {
-        if (string.IsNullOrWhiteSpace(contentType))
-        {
-            return false;
-        }
-
-        var separator = contentType.IndexOf(';');
-        var mediaType = (separator < 0 ? contentType : contentType[..separator]).Trim();
-        return mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase)
-            || mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mediaType, "application/xml", StringComparison.OrdinalIgnoreCase)
-            || mediaType.EndsWith("+xml", StringComparison.OrdinalIgnoreCase);
-    }
 }

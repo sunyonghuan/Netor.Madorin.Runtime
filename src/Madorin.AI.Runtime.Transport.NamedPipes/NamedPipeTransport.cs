@@ -227,6 +227,11 @@ public sealed class NamedPipeTransport : IAsyncDisposable
             await _stream.WriteAsync(data, ct).ConfigureAwait(false);
             await _stream.FlushAsync(ct).ConfigureAwait(false);
         }
+        catch (Exception error) when (error is IOException or OperationCanceledException)
+        {
+            await _stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
         finally
         {
             _writeGate.Release();

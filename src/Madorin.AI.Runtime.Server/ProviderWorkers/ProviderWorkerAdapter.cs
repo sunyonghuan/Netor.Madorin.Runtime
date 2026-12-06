@@ -1,12 +1,13 @@
 using System.Runtime.CompilerServices;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Providers.Abstractions;
+using Madorin.AI.Runtime.Providers.WorkerHost;
 
 namespace Madorin.AI.Runtime.Server.ProviderWorkers;
 
 public sealed class ProviderWorkerAdapter(
     ProviderWorkerProcess process,
-    ProviderConnectionConfig connection) : IRuntimeProviderAdapter, IRuntimeProviderModelCatalogSource
+    ProviderConnectionConfig connection) : IRuntimeProviderAdapter, IRuntimeProviderModelCatalogSource, IProviderRequestSizeLimit
 {
     private readonly ProviderWorkerProcess _process =
         process ?? throw new ArgumentNullException(nameof(process));
@@ -14,6 +15,15 @@ public sealed class ProviderWorkerAdapter(
         connection ?? throw new ArgumentNullException(nameof(connection));
 
     public string ProviderId => _connection.ProviderId;
+
+    public string? GetSizeViolation(RuntimeProviderRequest request)
+    {
+        var projected = ProviderRequestCompatibilityProjector.Project(request, this);
+        var frame = ProviderWorkerProcess.CreateInvokeFrame(_connection, projected with
+            { InternalRequestId = projected.InternalRequestId ?? new string('0', 32) }, new string('0', 32));
+        var length = ProviderWorkerFrameCodec.GetSerializedLength(frame);
+        return length > ProviderWorkerIpc.MaxFrameLength ? $"Worker frame {length}/{ProviderWorkerIpc.MaxFrameLength} bytes" : null;
+    }
 
     /// <summary>
     /// 优先用连接配置；否则用 Worker hello.ok 协商能力。
