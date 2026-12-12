@@ -240,6 +240,73 @@ public sealed class ExpertOrchestrationRegressionTests
     }
 
     [TestMethod]
+    [DataRow(12)]
+    [DataRow(72)]
+    public async Task Delegate_ChildExceedsLegacyRoundCap_StillCompletes(int toolRounds)
+    {
+        await using var fixture = await Fixture.CreateAsync(withTools: true, new ToolCatalogSnapshot(
+            "0", "0", [new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}")]));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "notes", TestContext.CancellationToken);
+        await fixture.GrantChildReadsAsync(TestContext.CancellationToken);
+        await fixture.StartAsync();
+        var requestsBeforeDelegation = fixture.Child.Requests.Count;
+        fixture.Child.FileReadRounds = fixture.Child.Requests.Count + toolRounds;
+
+        var result = await fixture.RouteAsync(
+            "RouteDelegateAgentToolAsync",
+            "mcli_delegate_agent",
+            """{"agentName":"Reviewer","task":"review"}""",
+            TestContext.CancellationToken);
+
+        Assert.IsTrue(result.Success, ((TextContentBlock)result.Content.Single()).Text);
+        Assert.AreEqual(toolRounds + 1, fixture.Child.Requests.Count - requestsBeforeDelegation);
+        Assert.Contains("\"success\":true", ((TextContentBlock)result.Content.Single()).Text);
+    }
+
+    [TestMethod]
+    public async Task Delegate_ChildToolFailureDoesNotFailTheWholeTask()
+    {
+        var read = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(withTools: true, new ToolCatalogSnapshot("0", "0", [read]));
+        await fixture.StartAsync();
+        await fixture.GrantChildReadsAsync(TestContext.CancellationToken);
+        fixture.Child.FileReadRounds = fixture.Child.Requests.Count + 1;
+
+        var result = await fixture.RouteAsync(
+            "RouteDelegateAgentToolAsync",
+            "mcli_delegate_agent",
+            """{"agentName":"Reviewer","task":"review"}""",
+            TestContext.CancellationToken);
+
+        Assert.IsTrue(result.Success, ((TextContentBlock)result.Content.Single()).Text);
+        var requests = fixture.Child.Requests.ToArray();
+        Assert.HasCount(3, requests);
+        var receipt = Assert.ContainsSingle(requests[2].Messages
+            .SelectMany(message => message.Content).OfType<ToolResultContentBlock>());
+        Assert.IsFalse(receipt.Success);
+    }
+
+    [TestMethod]
+    public async Task Delegate_ChildProviderException_ReturnsErrorDetail()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.StartAsync();
+        fixture.Child.BeforeOutput = _ => throw new InvalidOperationException("child transport exploded");
+
+        var result = await fixture.RouteAsync(
+            "RouteDelegateAgentToolAsync",
+            "mcli_delegate_agent",
+            """{"agentName":"Reviewer","task":"review"}""",
+            TestContext.CancellationToken);
+
+        Assert.IsFalse(result.Success);
+        var message = ((TextContentBlock)result.Content.Single()).Text;
+        Assert.Contains("failed to complete the task", message);
+        Assert.Contains("[ProviderRequestFailed]", message);
+        Assert.Contains("InvalidOperationException", message);
+    }
+
+    [TestMethod]
     [Timeout(10_000, CooperativeCancellation = true)]
     [DataRow(false)]
     [DataRow(true)]

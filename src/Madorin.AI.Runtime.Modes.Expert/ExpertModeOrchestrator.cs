@@ -285,7 +285,7 @@ public sealed partial class ExpertModeOrchestrator(
                 ct).ConfigureAwait(false);
 
             // Invoke sub-agent with the delegated task
-            var (subAgentContent, success, _) = await InvokeSubAgentAsync(
+            var (subAgentContent, success, _, subAgentError) = await InvokeSubAgentAsync(
                 targetAgent.AgentId,
                 targetAgent,
                 delegatedTask!,
@@ -320,7 +320,8 @@ public sealed partial class ExpertModeOrchestrator(
                 var failurePayload = JsonSerializer.SerializeToElement(
                     new InvocationFailedEvent(
                         invocationId,
-                        CreateRuntimeError("SubAgentFailed", $"Sub-agent '@{delegatedAgentName}' failed to complete the task.")),
+                        CreateRuntimeError("SubAgentFailed",
+                            $"Sub-agent '@{delegatedAgentName}' failed to complete the task. {subAgentError}")),
                     RuntimeJsonContext.Default.InvocationFailedEvent);
                 yield return await CreateEnvelopeAsync(
                     runtimeInstanceId,
@@ -1353,7 +1354,7 @@ public sealed partial class ExpertModeOrchestrator(
                 $"Sub-agent '{request.AgentName}' not found in AvailableAgents and temporary creation was not enabled. Available: [{availableAgentIds}]");
         }
 
-        var (content, success, evidence) = await InvokeSubAgentAsync(
+        var (content, success, evidence, subAgentError) = await InvokeSubAgentAsync(
             targetAgent.AgentId,
             targetAgent,
             request.Task,
@@ -1368,7 +1369,7 @@ public sealed partial class ExpertModeOrchestrator(
             return new AgentJobWorkerResult(
                 false,
                 null,
-                $"Sub-agent '{targetAgent.AgentId}' failed to complete the task.");
+                $"Sub-agent '{targetAgent.AgentId}' failed to complete the task. {subAgentError}");
         }
 
         return new AgentJobWorkerResult(true, FlattenContentText(content), null, evidence);
@@ -1451,9 +1452,10 @@ public sealed partial class ExpertModeOrchestrator(
         ContentBlock[] subAgentContent;
         bool success;
         ExpertToolEvidence[] evidence;
+        string? subAgentError;
         try
         {
-            (subAgentContent, success, evidence) = await InvokeSubAgentAsync(
+            (subAgentContent, success, evidence, subAgentError) = await InvokeSubAgentAsync(
                 resolvedAgentName, targetAgent, task, runId, sessionId,
                 parentInvocationId, expert.Agent.AgentId, expert.ContextPolicy, timeout.Token).ConfigureAwait(false);
             timeout.Token.ThrowIfCancellationRequested();
@@ -1473,7 +1475,7 @@ public sealed partial class ExpertModeOrchestrator(
                 delegated: true,
                 agentName: resolvedAgentName,
                 task: task,
-                message: $"Sub-agent '{resolvedAgentName}' failed to complete the task.",
+                message: $"Sub-agent '{resolvedAgentName}' failed to complete the task. {subAgentError}",
                 resultText: null);
         }
 
@@ -1866,7 +1868,7 @@ public sealed partial class ExpertModeOrchestrator(
                 return CreatePlanToolResult(toolCall, false, SerializeStepExecutionResult(failed, stepId));
             }
 
-            var (content, success, evidence) = await InvokeSubAgentAsync(
+            var (content, success, evidence, subAgentError) = await InvokeSubAgentAsync(
                 target.AgentId, target, step.Description ?? step.Title, runId, sessionId,
                 invocationId, expert.Agent.AgentId, expert.ContextPolicy, ct).ConfigureAwait(false);
             stepEvidence = evidence;
@@ -1875,7 +1877,9 @@ public sealed partial class ExpertModeOrchestrator(
             {
                 var failed = await _planManager.UpdateStepStatusAsync(
                     stepId, runId, ExpertStepStatus.Failed, progress: 0,
-                    notes: "Assigned Agent did not complete the step.", ct).ConfigureAwait(false);
+                    notes: success
+                        ? "Assigned Agent completed without a text result."
+                        : $"Assigned Agent did not complete the step. {subAgentError}", ct).ConfigureAwait(false);
                 return CreatePlanToolResult(toolCall, false, SerializeStepExecutionResult(failed, stepId));
             }
         }
@@ -2877,6 +2881,19 @@ public sealed partial class ExpertModeOrchestrator(
         string.Equals(error.Code, RuntimeErrorCodes.AuthenticationFailed, StringComparison.Ordinal)
         || string.Equals(error.Category, "authentication", StringComparison.Ordinal);
 
+    /// <summary>把子 Agent 的 Provider 错误展开为“错误码 + 详情”，供工具结果和并行 Job 回传。</summary>
+    private static string FormatSubAgentError(RuntimeError error)
+    {
+        var details = error.ProviderDetails is { ValueKind: JsonValueKind.Object } detailsObject
+            ? string.Join("; ", detailsObject.EnumerateObject()
+                .Where(static property => property.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number)
+                .Select(static property => $"{property.Name}={property.Value}"))
+            : string.Empty;
+        return string.IsNullOrEmpty(details)
+            ? $"[{error.Code}] {error.Message}"
+            : $"[{error.Code}] {error.Message} ({details})";
+    }
+
     private static bool IsDroppableDelta(string messageType) =>
         string.Equals(messageType, MessageTypes.TextDelta, StringComparison.Ordinal)
         || string.Equals(messageType, MessageTypes.ReasoningDelta, StringComparison.Ordinal);
@@ -3309,7 +3326,7 @@ public sealed partial class ExpertModeOrchestrator(
     /// <summary>
     /// Invokes a sub-agent with the delegated task, supporting full tool calling capabilities.
     /// </summary>
-    private async Task<(ContentBlock[] content, bool success, ExpertToolEvidence[] evidence)> InvokeSubAgentAsync(
+    private async Task<(ContentBlock[] content, bool success, ExpertToolEvidence[] evidence, string? error)> InvokeSubAgentAsync(
         string subAgentName,
         AgentRef subAgent,
         string task,
@@ -3385,11 +3402,11 @@ public sealed partial class ExpertModeOrchestrator(
 
         var assistantContent = new List<ContentBlock>();
         var evidence = new List<ExpertToolEvidence>();
-        var maxToolRounds = _runtimeLimits.MaxToolRounds ?? 10;
-        var maxToolCallsPerRound = _runtimeLimits.MaxToolCallsPerRound ?? 64;
+        var maxToolRounds = _runtimeLimits.MaxToolRounds;
+        var maxToolCallsPerRound = _runtimeLimits.MaxToolCallsPerRound;
 
         // Sub-agent tool calling loop
-        for (var toolRound = 0; toolRound < maxToolRounds; toolRound++)
+        for (var toolRound = 0; ; toolRound++)
         {
             assistantContent.Clear();
 
@@ -3421,7 +3438,8 @@ public sealed partial class ExpertModeOrchestrator(
             catch (Exception ex) when (!ct.IsCancellationRequested && IsSummaryFailure(ex))
             {
                 Trace.TraceWarning("Child context projection failed for agent {0}: {1}", subAgentName, ex.Message);
-                return ([], false, evidence.ToArray());
+                return ([], false, evidence.ToArray(),
+                    $"The sub-agent's context projection failed. {ex.Message}");
             }
             if (retryAfter == 0) { subAgentMessages = [.. subAgentRequest.Messages]; }
 
@@ -3429,46 +3447,71 @@ public sealed partial class ExpertModeOrchestrator(
             var completed = false;
             RuntimeError? failure = null;
 
-            await foreach (var providerEvent in ProviderInvocationBoundary.CompleteStreamingAsync(
-                subAgentProvider,
-                subAgentRequest,
-                ct).ConfigureAwait(false))
+            try
             {
-                switch (providerEvent)
+                await foreach (var providerEvent in ProviderInvocationBoundary.CompleteStreamingAsync(
+                    subAgentProvider,
+                    subAgentRequest,
+                    ct).ConfigureAwait(false))
                 {
-                    case UsageUpdatedProviderEvent usage:
-                        _nestedUsage.Enqueue(usage with { RequestId = subAgentRequest.InternalRequestId, ModelId = subAgentModelId, NestingLevel = 1 });
-                        break;
-                    case InvocationCompletedProviderEvent:
-                        completed = true;
-                        break;
-                    case InvocationFailedProviderEvent failed:
-                        failure = failed.Error;
-                        break;
-                    default:
-                        if (providerEvent is AttachmentCompletedProviderEvent attachment)
-                        {
-                            AccumulateAssistantContent(assistantContent, attachment);
-                            var markdown = await ProviderAttachmentDelivery.SaveAsync(attachment,
-                                _toolResultBlobStore ?? throw new InvalidOperationException("No output Blob store."),
-                                AppContext.BaseDirectory, ct).ConfigureAwait(false);
-                            AccumulateAssistantContent(assistantContent,
-                                new TextDeltaProviderEvent(attachment.InvocationId, markdown));
+                    switch (providerEvent)
+                    {
+                        case UsageUpdatedProviderEvent usage:
+                            _nestedUsage.Enqueue(usage with { RequestId = subAgentRequest.InternalRequestId, ModelId = subAgentModelId, NestingLevel = 1 });
                             break;
-                        }
-                        AccumulateAssistantContent(assistantContent, providerEvent);
+                        case InvocationCompletedProviderEvent:
+                            completed = true;
+                            break;
+                        case InvocationFailedProviderEvent failed:
+                            failure = failed.Error;
+                            break;
+                        default:
+                            if (providerEvent is AttachmentCompletedProviderEvent attachment)
+                            {
+                                AccumulateAssistantContent(assistantContent, attachment);
+                                var markdown = await ProviderAttachmentDelivery.SaveAsync(attachment,
+                                    _toolResultBlobStore ?? throw new InvalidOperationException("No output Blob store."),
+                                    AppContext.BaseDirectory, ct).ConfigureAwait(false);
+                                AccumulateAssistantContent(assistantContent,
+                                    new TextDeltaProviderEvent(attachment.InvocationId, markdown));
+                                break;
+                            }
+                            AccumulateAssistantContent(assistantContent, providerEvent);
+                            break;
+                    }
+    
+                    if (completed || failure is not null)
+                    {
                         break;
+                    }
                 }
-
-                if (completed || failure is not null)
-                {
-                    break;
-                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (RuntimeProviderException ex)
+            {
+                failure = ex.Error;
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError(
+                    "Sub-agent Provider stream failed. ProviderId={0}. AgentId={1}. {2}",
+                    subAgentProviderId,
+                    subAgentName,
+                    ex);
+                failure = ProviderErrorFactory.Create(
+                    string.IsNullOrWhiteSpace(subAgentProviderId) ? "Provider" : subAgentProviderId,
+                    ex);
             }
 
             if (failure is not null || !completed)
             {
-                return ([], false, evidence.ToArray());
+                return ([], false, evidence.ToArray(),
+                    failure is not null
+                        ? FormatSubAgentError(failure)
+                        : "The sub-agent Provider stream ended without a completion event.");
             }
 
             // Check for tool calls
@@ -3480,14 +3523,25 @@ public sealed partial class ExpertModeOrchestrator(
                     TextContentBlock text => !string.IsNullOrWhiteSpace(text.Text),
                     _ => false
                 });
-                return hasOutput && evidence.All(static item => item.Success)
-                    ? (assistantContent.ToArray(), true, evidence.ToArray())
-                    : ([], false, evidence.ToArray());
+                if (!hasOutput)
+                {
+                    return ([], false, evidence.ToArray(),
+                        "The sub-agent finished without text output after its tool calls.");
+                }
+
+                return (assistantContent.ToArray(), true, evidence.ToArray(), null);
             }
 
-            if (toolCalls.Length > maxToolCallsPerRound)
+            if (maxToolCallsPerRound is { } toolCallLimit && toolCalls.Length > toolCallLimit)
             {
-                return ([], false, evidence.ToArray());
+                return ([], false, evidence.ToArray(),
+                    $"The sub-agent Provider requested {toolCalls.Length} tools in one round; the limit is {toolCallLimit}.");
+            }
+
+            if (maxToolRounds is { } toolRoundLimit && toolRound >= toolRoundLimit)
+            {
+                return ([], false, evidence.ToArray(),
+                    $"The sub-agent exceeded the {toolRoundLimit}-round tool limit.");
             }
 
             // Add assistant message to conversation
@@ -3503,7 +3557,8 @@ public sealed partial class ExpertModeOrchestrator(
                 var liveCatalog = CaptureSubAgentCatalog() ?? catalogSnapshot;
                 if (liveCatalog is null || _toolGateway is null)
                 {
-                    return ([], false, evidence.ToArray());
+                    return ([], false, evidence.ToArray(),
+                        "The selected Runtime does not have a tool gateway.");
                 }
 
                 var invocation = new ToolInvocation(
@@ -3545,7 +3600,8 @@ public sealed partial class ExpertModeOrchestrator(
                     }
                     else
                     {
-                        return ([], false, evidence.ToArray());
+                        return ([], false, evidence.ToArray(),
+                            "The sub-agent requested a tool that requires permission or approval, but no consent coordinator is available.");
                     }
                 }
 
@@ -3555,7 +3611,8 @@ public sealed partial class ExpertModeOrchestrator(
                     toolResult.Success, DateTimeOffset.UtcNow));
                 if (_runtimeLimits.MaxToolResultBytesPerInvocation is { } quota && (totalResultBytes += GetContentByteCount(toolResult)) > quota)
                 {
-                    return ([], false, evidence.ToArray());
+                    return ([], false, evidence.ToArray(),
+                        $"The sub-agent's tool results exceeded the configured limit ({totalResultBytes} / {quota} bytes).");
                 }
                 toolResult = await ToolResultPreview.MaterializeAsync(toolResult, ProviderSupportsFileBlobs(subAgentProvider),
                     _toolResultBlobStore, previewLimit, runId, ct).ConfigureAwait(false);
@@ -3564,9 +3621,6 @@ public sealed partial class ExpertModeOrchestrator(
                     [toolResult]));
             }
         }
-
-        // Exceeded max tool rounds
-        return ([], false, evidence.ToArray());
     }
 
     private sealed class MemorySnapshotLease(
