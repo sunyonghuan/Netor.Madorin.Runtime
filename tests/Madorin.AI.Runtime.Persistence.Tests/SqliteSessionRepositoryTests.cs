@@ -917,6 +917,37 @@ public sealed class SqliteSessionRepositoryTests
         Assert.AreEqual("assistant", firstPage[1].Role);
     }
 
+    [TestMethod]
+    public async Task UpdateRunProgressAsync_WithCompactionPhases_AcceptsCompactionStages()
+    {
+        await using var connection = await CreateDatabaseAsync(TestContext.CancellationToken);
+        var (repository, runId) = await CreateRunAsync(connection, TestContext.CancellationToken);
+
+        string[] compactionPhases =
+        [
+            "context-compacting",
+            "context-compacting-retry",
+            "context-compaction-deferred",
+            "context-compaction-completed",
+            "context-compaction-cancelled",
+            "context-compaction-failed",
+        ];
+
+        foreach (var phase in compactionPhases)
+        {
+            await repository.UpdateRunProgressAsync(
+                runId,
+                RunStatus.Running,
+                phase,
+                currentStep: "step",
+                completedUnits: 1,
+                totalUnits: 3,
+                lastRunSequence: 1,
+                errorJson: null,
+                TestContext.CancellationToken);
+        }
+    }
+
     private static async Task<(SqliteSessionRepository Repository, string RunId)> CreateRunAsync(
         SqliteConnection connection,
         CancellationToken ct)

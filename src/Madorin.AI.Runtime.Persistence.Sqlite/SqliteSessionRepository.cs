@@ -1977,7 +1977,13 @@ public sealed class SqliteSessionRepository : ISessionRepository
             and not "waiting-for-approval"
             and not "waiting-for-credentials"
             and not "persisting"
-            and not "terminal")
+            and not "terminal"
+            and not "context-compacting"
+            and not "context-compacting-retry"
+            and not "context-compaction-deferred"
+            and not "context-compaction-completed"
+            and not "context-compaction-cancelled"
+            and not "context-compaction-failed")
         {
             throw new ArgumentException($"Unsupported Run phase '{phase}'.", nameof(phase));
         }
