@@ -17,6 +17,7 @@
     <Project Path="src/Madorin.AI.Runtime.Persistence.Files/Madorin.AI.Runtime.Persistence.Files.csproj" />
     <Project Path="src/Madorin.AI.Runtime.Persistence.Sqlite/Madorin.AI.Runtime.Persistence.Sqlite.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.Abstractions/Madorin.AI.Runtime.Providers.Abstractions.csproj" />
+    <Project Path="src/Providers/Madorin.AI.Runtime.Providers.MafRuntime/Madorin.AI.Runtime.Providers.MafRuntime.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.WorkerHost/Madorin.AI.Runtime.Providers.WorkerHost.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.Aliyun/Madorin.AI.Runtime.Providers.Aliyun.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.Anthropic/Madorin.AI.Runtime.Providers.Anthropic.csproj" />

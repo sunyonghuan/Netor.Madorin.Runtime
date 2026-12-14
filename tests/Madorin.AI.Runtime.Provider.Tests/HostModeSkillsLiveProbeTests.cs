@@ -177,7 +177,7 @@ public sealed class HostModeSkillsLiveProbeTests
     private SkillsInvocationContext CreateHostSkills(SkillActivationStore store, bool activated)
     {
         var paths = activated
-            ? MafSkillsAgentFactory.ResolveHostLoadableMaterializedPaths(
+            ? HostModeSkillPathResolver.ResolveHostLoadableMaterializedPaths(
                 new SkillsInvocationContext(
                     "catalog-live",
                     [],

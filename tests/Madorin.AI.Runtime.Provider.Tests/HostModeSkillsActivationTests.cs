@@ -118,7 +118,7 @@ public sealed class HostModeSkillsActivationTests
             StringComparison.OrdinalIgnoreCase);
 
         Assert.IsTrue(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "demo-skill", out var path, out var error));
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "demo-skill", out var path, out var error));
         Assert.AreEqual(_skillPath, path);
         Assert.IsNull(error);
 
@@ -165,11 +165,11 @@ public sealed class HostModeSkillsActivationTests
             ]);
 
         Assert.IsTrue(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "demo-skill", out var path, out var error));
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "demo-skill", out var path, out var error));
         Assert.AreEqual(_skillPath, path);
         Assert.IsNull(error);
 
-        var resolved = MafSkillsAgentFactory.ResolveHostLoadableMaterializedPaths(context);
+        var resolved = HostModeSkillPathResolver.ResolveHostLoadableMaterializedPaths(context);
         Assert.ContainsSingle(resolved);
         Assert.AreEqual(_skillPath, resolved[0]);
     }
@@ -188,12 +188,12 @@ public sealed class HostModeSkillsActivationTests
 
         var context = CreateHostContext(store, ["demo-skill"]);
         Assert.IsFalse(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "other-skill", out _, out var error));
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "other-skill", out _, out var error));
         Assert.IsFalse(string.IsNullOrWhiteSpace(error));
         Assert.Contains("allowlist", error!, StringComparison.OrdinalIgnoreCase);
 
         Assert.IsFalse(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "demo-skill", out _, out error));
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "demo-skill", out _, out error));
         Assert.IsFalse(string.IsNullOrWhiteSpace(error));
         Assert.Contains("skill.search", error!, StringComparison.OrdinalIgnoreCase);
     }

@@ -89,7 +89,7 @@ public sealed class HostModeSkillsDirectTests
         var context = CreateDirectContext(["alpha-skill"]);
 
         Assert.IsTrue(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "alpha-skill", out var path, out var error),
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "alpha-skill", out var path, out var error),
             error);
         Assert.IsFalse(string.IsNullOrWhiteSpace(path));
         Assert.IsNull(error);
@@ -103,7 +103,7 @@ public sealed class HostModeSkillsDirectTests
         var context = CreateDirectContext(["alpha-skill"]);
 
         Assert.IsFalse(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "other-skill", out _, out var error));
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "other-skill", out _, out var error));
         Assert.Contains("allowlist", error!, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("skill.search", error!, StringComparison.OrdinalIgnoreCase);
     }
@@ -145,10 +145,10 @@ public sealed class HostModeSkillsDirectTests
         Assert.AreEqual(0, store.Count);
 
         Assert.IsTrue(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "skill-30", out _, out var error),
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "skill-30", out _, out var error),
             error);
         Assert.IsTrue(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "skill-01", out _, out error),
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "skill-01", out _, out error),
             error);
     }
 
@@ -162,7 +162,7 @@ public sealed class HostModeSkillsDirectTests
             SkillDiscoveryModes.Progressive);
 
         Assert.IsFalse(
-            MafSkillsAgentFactory.TryResolveLoadPath(context, "alpha-skill", out _, out var error));
+            HostModeSkillPathResolver.TryResolveLoadPath(context, "alpha-skill", out _, out var error));
         Assert.Contains("skill.search", error!, StringComparison.OrdinalIgnoreCase);
     }
 

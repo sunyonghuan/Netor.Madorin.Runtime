@@ -8,7 +8,7 @@ namespace Madorin.AI.Runtime.Services.Skills;
 /// <summary>
 /// Builds host-mode Invocation skill fields: catalog metadata is retained for load.
 /// Snapshot MaterializedPaths stay empty at request build; live Loadable is resolved later
-/// via <c>MafSkillsAgentFactory.ResolveHostLoadableMaterializedPaths</c>
+/// via <c>HostModeSkillPathResolver.ResolveHostLoadableMaterializedPaths</c>
 /// (progressive: activation; direct: full allowlist).
 /// </summary>
 public static class HostModeSkillsSnapshot

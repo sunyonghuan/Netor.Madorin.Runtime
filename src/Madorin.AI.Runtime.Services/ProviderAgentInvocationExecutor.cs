@@ -130,6 +130,6 @@ public sealed class ProviderAgentInvocationExecutor : IAgentInvocationExecutor
             CatalogDescriptionsByName: request.SkillCatalogDescriptionsByName,
             ScopeSourceRoots: request.SkillScopeSourceRoots,
             SkillDiscoveryMode: request.SkillDiscoveryMode);
-        return MafSkillsAgentFactory.ResolveHostLoadableMaterializedPaths(probe);
+        return HostModeSkillPathResolver.ResolveHostLoadableMaterializedPaths(probe);
     }
 }

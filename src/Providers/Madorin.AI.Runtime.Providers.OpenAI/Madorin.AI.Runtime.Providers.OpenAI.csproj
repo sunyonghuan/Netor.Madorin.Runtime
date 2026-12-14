@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Madorin.AI.Runtime.Providers.Abstractions\Madorin.AI.Runtime.Providers.Abstractions.csproj" />
+    <ProjectReference Include="..\Madorin.AI.Runtime.Providers.MafRuntime\Madorin.AI.Runtime.Providers.MafRuntime.csproj" />
   </ItemGroup>
 
   <ItemGroup>

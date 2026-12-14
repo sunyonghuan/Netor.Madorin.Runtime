@@ -31,7 +31,7 @@ public sealed class HostModeLoadableSkillsSource : AgentSkillsSource
     public override Task<IList<AgentSkill>> GetSkillsAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var paths = MafSkillsAgentFactory.ResolveHostLoadableMaterializedPaths(_context);
+        var paths = HostModeSkillPathResolver.ResolveHostLoadableMaterializedPaths(_context);
         if (paths.Length == 0)
         {
             // MAF only registers load_skill / read_skill_resource / run_skill_script when the

@@ -2951,7 +2951,7 @@ public sealed partial class ExpertModeOrchestrator(
                 CatalogDescriptionsByName: _hostCatalogDescriptionsByName,
                 ScopeSourceRoots: _hostScopeSourceRoots,
                 SkillDiscoveryMode: _hostSkillDiscoveryMode);
-            var loadablePaths = MafSkillsAgentFactory.ResolveHostLoadableMaterializedPaths(hostContext);
+            var loadablePaths = HostModeSkillPathResolver.ResolveHostLoadableMaterializedPaths(hostContext);
             return hostContext with { SkillMaterializedPaths = loadablePaths };
         }
 
