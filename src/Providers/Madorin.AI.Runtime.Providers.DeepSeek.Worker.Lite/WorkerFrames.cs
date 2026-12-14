@@ -1,0 +1,90 @@
+using System.Buffers.Binary;
+
+namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
+
+/// <summary>帧类型判别值，与宿主 ProviderWorkerFrames 的 type 字段保持一致。</summary>
+internal static class FrameTypes
+{
+    public const string Hello = "hello";
+    public const string HelloOk = "hello.ok";
+    public const string Invoke = "invoke";
+    public const string Event = "event";
+    public const string Cancel = "cancel";
+    public const string Ping = "ping";
+    public const string Pong = "pong";
+    public const string Shutdown = "shutdown";
+    public const string BlobRead = "blob.read";
+    public const string BlobWrite = "blob.write";
+}
+
+/// <summary>
+/// 从 invoke 帧中提取出的调用上下文。只搬运 Worker 必需的字段，
+/// 请求体其余部分在 <see cref="RequestJson"/> 中原样保留，不做完整反序列化。
+/// </summary>
+internal sealed record InvokeContext(
+    string InvocationId,
+    string? Generation,
+    string ModelId,
+    string? ApiKey,
+    string BaseUrl,
+    string RequestJson);
+
+/// <summary>长度前缀（大端 uint32）JSON 帧的读写，帧体在分块缓冲区之间复用。</summary>
+internal static class FrameCodec
+{
+    public const int MaximumFrameLength = 16 * 1024 * 1024;
+
+    /// <summary>读取一帧。返回的缓冲区归调用方所有，用完需归还到池。</summary>
+    public static async Task<(byte[] Buffer, int Length)?> ReadAsync(
+        Stream stream,
+        CancellationToken ct)
+    {
+        var header = new byte[4];
+        var headerRead = await ReadExactAsync(stream, header, ct).ConfigureAwait(false);
+        if (headerRead < 4)
+        {
+            return null;
+        }
+
+        var length = BinaryPrimitives.ReadUInt32BigEndian(header);
+        if (length == 0 || length > MaximumFrameLength)
+        {
+            throw new InvalidDataException($"Worker frame length {length} is out of range.");
+        }
+
+        var buffer = new byte[length];
+        var bodyRead = await ReadExactAsync(stream, buffer, ct).ConfigureAwait(false);
+        if (bodyRead < length)
+        {
+            throw new EndOfStreamException("Worker frame body was truncated.");
+        }
+
+        return (buffer, (int)length);
+    }
+
+    public static async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> body, CancellationToken ct)
+    {
+        var header = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)body.Length);
+        await stream.WriteAsync(header, ct).ConfigureAwait(false);
+        await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(offset), ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return offset;
+            }
+
+            offset += read;
+        }
+
+        return offset;
+    }
+}
