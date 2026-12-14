@@ -150,7 +150,7 @@ public sealed class BuiltinToolRegistry : IBuiltinToolRegistry
             CommandToolId,
             "mcli",
             "Run command",
-            "Run commands and programs such as git, dotnet, Python, and installed CLIs. Put the command and its arguments in script; separate multiple commands with newlines to execute them in one shell process. Use the current platform's shell syntax and quote paths containing spaces. Script text, paths, and arguments use Unicode. Keep script within 8 KiB UTF-8: use mcli_fs_write for long prompts, request bodies, or scripts, then pass file paths using the program's supported file-input options or invoke script files with their interpreter. Do not read a long file back into a command-line argument. Alternatively, use stdin (up to 1 MiB UTF-8) when the program supports standard input. Input errors are returned as tool failures; correct the input and retry with a new tool call id. Permission denials must not be bypassed. Returns shell, exitCode, stdout, stderr, stdoutTruncated, and stderrTruncated. Example: {\"script\":\"git status\\ngit diff\"}.",
+            "Run commands and programs such as git, dotnet, Python, and installed CLIs. Put the command and its arguments in script; separate multiple commands with newlines to execute them in one shell process. Use the current platform's shell syntax and quote paths containing spaces. Script text, paths, and arguments use Unicode. Keep script within 8 KiB UTF-8: use mcli_fs_write for long prompts, request bodies, or scripts, then pass file paths using the program's supported file-input options or invoke script files with their interpreter. Do not read a long file back into a command-line argument. Alternatively, use stdin (up to 1 MiB UTF-8) when the program supports standard input. Input errors are returned as tool failures; correct the input and retry with a new tool call id. Permission denials must not be bypassed. Long-running commands can set timeoutMs up to 300000; on timeout the process tree is stopped and output captured so far is returned with exitCode -1. Returns shell, exitCode, stdout, stderr, stdoutTruncated, and stderrTruncated. Example: {\"script\":\"git status\\ngit diff\"}.",
             """
             {
               "type":"object",
@@ -160,7 +160,8 @@ public sealed class BuiltinToolRegistry : IBuiltinToolRegistry
                 "workingDirectory":{"type":"string","description":"Initial working directory. Default: current workspace root. Relative paths resolve from the workspace root."},
                 "environment":{"type":"object","additionalProperties":{"type":"string"},"default":{},"description":"Environment variable overrides, as string values. Default: inherit the full CLI environment."},
                 "stdin":{"type":"string","default":"","description":"Standard input text, up to 1 MiB UTF-8. Use for long prompts or request bodies only when the program supports standard input. Default: empty input followed by EOF."},
-                "encoding":{"type":"string","enum":["utf-8","gbk","gb18030"],"default":"utf-8","description":"Character encoding for stdin, stdout, and stderr. Default utf-8. Select gbk or gb18030 for programs using that stream encoding."}
+                "encoding":{"type":"string","enum":["utf-8","gbk","gb18030"],"default":"utf-8","description":"Character encoding for stdin, stdout, and stderr. Default utf-8. Select gbk or gb18030 for programs using that stream encoding."},
+                "timeoutMs":{"type":"integer","minimum":1000,"maximum":300000,"description":"Maximum execution time in milliseconds. Default and upper limit are 300000 (5 minutes). On timeout the process tree is stopped and exitCode is -1."}
               },
               "required":["script"],
               "additionalProperties":false
@@ -169,7 +170,8 @@ public sealed class BuiltinToolRegistry : IBuiltinToolRegistry
             """{"type":"object","properties":{"exitCode":{"type":"integer"},"stdout":{"type":"string"},"stderr":{"type":"string"},"stdoutTruncated":{"type":"boolean"},"stderrTruncated":{"type":"boolean"},"shell":{"type":"string"}},"required":["exitCode","stdout","stderr","stdoutTruncated","stderrTruncated","shell"],"additionalProperties":false}""",
             Capabilities: ["process.execute"],
             Risk: ToolRiskLevel.Process,
-            IsIdempotent: false),
+            IsIdempotent: false,
+            TimeoutSeconds: 300),
         new(
             HttpRequestToolId,
             "mcli",

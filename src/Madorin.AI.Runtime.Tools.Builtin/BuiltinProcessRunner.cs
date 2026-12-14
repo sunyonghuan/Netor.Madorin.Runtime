@@ -332,6 +332,8 @@ internal static class BuiltinProcessRunner
             startInfo.Environment[variable.Key] = variable.Value;
         }
 
+        // Windows 上用 Job Object 约束整棵进程树：取消或超时后，脱离父进程的后代也会随 Job 结束。
+        using var job = WindowsJobObject.TryCreate();
         using var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
         try
         {
@@ -339,6 +341,8 @@ internal static class BuiltinProcessRunner
             {
                 throw new InvalidOperationException("The process could not be started.");
             }
+
+            job?.Assign(process);
         }
         catch (Win32Exception ex)
         {
@@ -349,39 +353,139 @@ internal static class BuiltinProcessRunner
 
         try
         {
-            var outputBudget = new OutputBudget(MaxTotalOutputBytes);
-            var stdoutTask = ReadBoundedAsync(
-                process.StandardOutput.BaseStream,
-                outputBudget,
-                ct);
-            var stderrTask = ReadBoundedAsync(
-                process.StandardError.BaseStream,
-                outputBudget,
-                ct);
+            var budgetExhausted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var outputBudget = new OutputBudget(MaxTotalOutputBytes, budgetExhausted);
+            using var stdoutBuffer = new MemoryStream();
+            using var stderrBuffer = new MemoryStream();
+            var stdoutTask = ReadBoundedAsync(process.StandardOutput.BaseStream, outputBudget, stdoutBuffer, ct);
+            var stderrTask = ReadBoundedAsync(process.StandardError.BaseStream, outputBudget, stderrBuffer, ct);
             var inputTask = WriteInputAsync(process, standardInput, ct);
             var waitTask = process.WaitForExitAsync(ct);
-            await Task.WhenAll(stdoutTask, stderrTask, inputTask, waitTask).ConfigureAwait(false);
-            var stdout = await stdoutTask.ConfigureAwait(false);
-            var stderr = await stderrTask.ConfigureAwait(false);
-            return new ProcessOutput(
-                process.ExitCode,
-                encoding.GetString(stdout.Content),
-                encoding.GetString(stderr.Content),
-                stdout.IsTruncated,
-                stderr.IsTruncated);
+            var completion = Task.WhenAll(stdoutTask, stderrTask, inputTask, waitTask);
+            var finished = await Task.WhenAny(completion, budgetExhausted.Task).ConfigureAwait(false);
+            if (!ReferenceEquals(finished, completion))
+            {
+                // 输出预算耗尽：进程的输出已不可能完整返回，取消读取并结束整棵进程树。
+                job?.Dispose();
+                TryKillProcessTree(process);
+                await WaitForExitBrieflyAsync(process).ConfigureAwait(false);
+                await WaitBrieflyForStreamsAsync(stdoutTask, stderrTask).ConfigureAwait(false);
+                return BuildOutput(
+                    process,
+                    encoding,
+                    new BoundedOutput(stdoutBuffer.ToArray(), IsTruncated: true),
+                    new BoundedOutput(stderrBuffer.ToArray(), IsTruncated: true),
+                    timedOut: false);
+            }
+
+            ProcessOutput output;
+            try
+            {
+                await completion.ConfigureAwait(false);
+                output = BuildOutput(process, encoding, await stdoutTask, await stderrTask, timedOut: false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 令牌触发（本地超时或外部取消）：结束进程树并带回已捕获的输出，
+                // 由调用方根据自身令牌区分超时与取消。
+                job?.Dispose();
+                TryKillProcessTree(process);
+                await WaitForExitBrieflyAsync(process).ConfigureAwait(false);
+                await WaitBrieflyForStreamsAsync(stdoutTask, stderrTask).ConfigureAwait(false);
+                output = BuildOutput(
+                    process,
+                    encoding,
+                    new BoundedOutput(stdoutBuffer.ToArray(), IsTruncated: false),
+                    new BoundedOutput(stderrBuffer.ToArray(), IsTruncated: false),
+                    timedOut: true);
+            }
+
+            return output;
         }
         catch
         {
+            job?.Dispose();
             TryKillProcessTree(process);
             try
             {
                 await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
             }
-            catch (InvalidOperationException)
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
             {
             }
 
             throw;
+        }
+    }
+
+    private static ProcessOutput BuildOutput(
+        Process process,
+        Encoding encoding,
+        BoundedOutput stdout,
+        BoundedOutput stderr,
+        bool timedOut)
+    {
+        var exited = false;
+        try
+        {
+            exited = process.HasExited;
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        return new ProcessOutput(
+            timedOut ? -1 : exited ? process.ExitCode : -1,
+            DecodeSafely(encoding, stdout.Content),
+            DecodeSafely(encoding, stderr.Content),
+            stdout.IsTruncated,
+            stderr.IsTruncated,
+            timedOut);
+    }
+
+    private static async Task IgnoreCancellationAsync(Task task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    /// <summary>结束进程后短暂等待其退出，避免因残留句柄拖住调用。</summary>
+    private static async Task WaitForExitBrieflyAsync(Process process)
+    {
+        try
+        {
+            await process.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(3)).Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        {
+        }
+    }
+
+    /// <summary>进程结束后短暂等待输出流收尾；超时则按已捕获内容返回。</summary>
+    private static async Task WaitBrieflyForStreamsAsync(Task stdoutTask, Task stderrTask)
+    {
+        try
+        {
+            await Task.WhenAll(
+                    IgnoreCancellationAsync(stdoutTask),
+                    IgnoreCancellationAsync(stderrTask))
+                .WaitAsync(TimeSpan.FromSeconds(3))
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
         }
     }
 
@@ -439,9 +543,9 @@ internal static class BuiltinProcessRunner
     private static async Task<BoundedOutput> ReadBoundedAsync(
         Stream stream,
         OutputBudget totalBudget,
+        MemoryStream output,
         CancellationToken ct)
     {
-        using var output = new MemoryStream();
         var buffer = new byte[16 * 1024];
         while (true)
         {
@@ -460,19 +564,10 @@ internal static class BuiltinProcessRunner
 
             if (accepted < read)
             {
-                await DrainAsync(stream, buffer, ct).ConfigureAwait(false);
+                // 预算耗尽后由调用方结束整棵进程树；这里只需读到管道关闭。
+                totalBudget.MarkExhausted();
                 return new BoundedOutput(output.ToArray(), IsTruncated: true);
             }
-        }
-    }
-
-    private static async Task DrainAsync(
-        Stream stream,
-        byte[] buffer,
-        CancellationToken ct)
-    {
-        while (await stream.ReadAsync(buffer, ct).ConfigureAwait(false) != 0)
-        {
         }
     }
 
@@ -483,12 +578,25 @@ internal static class BuiltinProcessRunner
     {
         if (standardInput is not null)
         {
-            await process.StandardInput.WriteAsync(standardInput.AsMemory(), ct)
-                .ConfigureAwait(false);
-            await process.StandardInput.FlushAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await process.StandardInput.WriteAsync(standardInput.AsMemory(), ct)
+                    .ConfigureAwait(false);
+                await process.StandardInput.FlushAsync(ct).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                // 进程不读 stdin 就退出时管道已断，这不是执行失败。
+            }
         }
 
-        process.StandardInput.Close();
+        try
+        {
+            process.StandardInput.Close();
+        }
+        catch (IOException)
+        {
+        }
     }
 
     private static void TryKillProcessTree(Process process)
@@ -506,6 +614,21 @@ internal static class BuiltinProcessRunner
         catch (Win32Exception)
         {
         }
+    }
+
+    /// <summary>按指定编码解码输出，并去掉截断产生的末尾不完整多字节序列。</summary>
+    internal static string DecodeSafely(Encoding encoding, ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var decoder = encoding.GetDecoder();
+        var charCount = decoder.GetCharCount(bytes, flush: false);
+        var chars = new char[charCount];
+        decoder.GetChars(bytes, chars, flush: false);
+        return new string(chars);
     }
 
     private static void ValidateEnvironmentName(string name)
@@ -532,13 +655,17 @@ internal static class BuiltinProcessRunner
         string StandardOutput,
         string StandardError,
         bool StandardOutputTruncated,
-        bool StandardErrorTruncated);
+        bool StandardErrorTruncated,
+        bool TimedOut = false);
 
     private sealed record BoundedOutput(byte[] Content, bool IsTruncated);
 
-    private sealed class OutputBudget(int availableBytes)
+    private sealed class OutputBudget(int availableBytes, TaskCompletionSource exhausted)
     {
         private int _availableBytes = availableBytes;
+        private readonly TaskCompletionSource _exhausted = exhausted;
+
+        public void MarkExhausted() => _exhausted.TrySetResult();
 
         public int Reserve(int requestedBytes)
         {
@@ -546,6 +673,11 @@ internal static class BuiltinProcessRunner
             {
                 var reserved = Math.Min(requestedBytes, _availableBytes);
                 _availableBytes -= reserved;
+                if (reserved < requestedBytes)
+                {
+                    _exhausted.TrySetResult();
+                }
+
                 return reserved;
             }
         }

@@ -40,6 +40,7 @@ public sealed class BuiltinCommandToolExecutor : IToolExecutor
         var script = GetRequiredString(arguments, "script");
         var encoding = BuiltinCommandRunner.ResolveEncoding(GetOptionalString(arguments, "encoding"));
         var shell = BuiltinCommandRunner.NormalizeShell(GetOptionalString(arguments, "shell"));
+        var timeout = BuiltinCommandRunner.ResolveTimeout(GetOptionalInt(arguments, "timeoutMs"));
         var workingDirectory = CommandToolAuthorization.ResolveWorkingDirectory(
             permission.WorkspaceRoot, arguments);
         if (!CommandToolAuthorization.MatchesDirectory(permission.CommandWorkingDirectory, workingDirectory))
@@ -66,6 +67,7 @@ public sealed class BuiltinCommandToolExecutor : IToolExecutor
                 environment,
                 standardInput,
                 encoding,
+                timeout,
                 $"command:{workingDirectory}; shell:{executable.Name}"));
     }
 
@@ -111,6 +113,21 @@ public sealed class BuiltinCommandToolExecutor : IToolExecutor
         return property.GetString();
     }
 
+    internal static int? GetOptionalInt(JsonElement arguments, string propertyName)
+    {
+        if (!arguments.TryGetProperty(propertyName, out var property))
+        {
+            return null;
+        }
+
+        if (property.ValueKind != JsonValueKind.Number || !property.TryGetInt32(out var value))
+        {
+            throw new ArgumentException($"Tool argument '{propertyName}' must be an integer.");
+        }
+
+        return value;
+    }
+
     internal sealed class PreparedCommandExecution(
         ToolInvocation invocation,
         string executablePath,
@@ -119,6 +136,7 @@ public sealed class BuiltinCommandToolExecutor : IToolExecutor
         IReadOnlyDictionary<string, string> environment,
         string? standardInput,
         Encoding encoding,
+        TimeSpan timeout,
         string targetSummary) : IPreparedToolExecution
     {
         private int _disposed;
@@ -127,6 +145,9 @@ public sealed class BuiltinCommandToolExecutor : IToolExecutor
         public async Task<ToolResult> ExecuteAsync(CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            // 调用方的取消令牌与本次超时共同约束同一次执行；超时后由进程运行器结束整棵进程树。
+            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutSource.CancelAfter(timeout);
             try
             {
                 var output = await BuiltinProcessRunner.RunAsync(
@@ -136,23 +157,23 @@ public sealed class BuiltinCommandToolExecutor : IToolExecutor
                     environment,
                     standardInput,
                     encoding,
-                    ct).ConfigureAwait(false);
+                    timeoutSource.Token).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 var json = ToolJson.Write(writer =>
                 {
-                    writer.WriteStartObject();
-                    writer.WriteNumber("exitCode", output.ExitCode);
-                    writer.WriteString("stdout", output.StandardOutput);
-                    writer.WriteString("stderr", output.StandardError);
-                    writer.WriteBoolean("stdoutTruncated", output.StandardOutputTruncated);
-                    writer.WriteBoolean("stderrTruncated", output.StandardErrorTruncated);
-                    writer.WriteString("shell", Path.GetFileName(executablePath));
-                    writer.WriteEndObject();
+                    WriteOutput(writer, output);
                 });
-                return new ToolResult(invocation.CallId, invocation.ToolId, true, json);
+                return output.TimedOut
+                    ? new ToolResult(invocation.CallId, invocation.ToolId, false, OutputJson: json, Error: "Command timed out.")
+                    : new ToolResult(invocation.CallId, invocation.ToolId, true, json);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (OperationCanceledException)
+            {
+                return TimedOutResult();
             }
             catch (Exception ex) when (ex is IOException
                 or InvalidOperationException
@@ -161,6 +182,28 @@ public sealed class BuiltinCommandToolExecutor : IToolExecutor
             {
                 return new ToolResult(invocation.CallId, invocation.ToolId, false, Error: ex.Message);
             }
+        }
+
+        private void WriteOutput(Utf8JsonWriter writer, BuiltinProcessRunner.ProcessOutput output)
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("exitCode", output.ExitCode);
+            writer.WriteString("stdout", output.StandardOutput);
+            writer.WriteString("stderr", output.StandardError);
+            writer.WriteBoolean("stdoutTruncated", output.StandardOutputTruncated);
+            writer.WriteBoolean("stderrTruncated", output.StandardErrorTruncated);
+            writer.WriteString("shell", Path.GetFileName(executablePath));
+            writer.WriteEndObject();
+        }
+
+        private ToolResult TimedOutResult()
+        {
+            var json = ToolJson.Write(writer =>
+            {
+                WriteOutput(writer, new BuiltinProcessRunner.ProcessOutput(
+                    -1, string.Empty, string.Empty, false, false, TimedOut: true));
+            });
+            return new ToolResult(invocation.CallId, invocation.ToolId, false, OutputJson: json, Error: "Command timed out.");
         }
 
         public ValueTask DisposeAsync()

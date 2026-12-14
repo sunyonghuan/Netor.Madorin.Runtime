@@ -7,7 +7,26 @@ namespace Madorin.AI.Runtime.Tools.Builtin;
 internal static class BuiltinCommandRunner
 {
     private const int MaxScriptBytes = 8 * 1024;
+    public const int DefaultTimeoutMilliseconds = 300_000;
+    public const int MaxTimeoutMilliseconds = 300_000;
     private static readonly UTF8Encoding Utf8 = new(false, false);
+
+    public static TimeSpan ResolveTimeout(int? requested)
+    {
+        if (requested is null)
+        {
+            return TimeSpan.FromMilliseconds(DefaultTimeoutMilliseconds);
+        }
+
+        if (requested < 1000 || requested > MaxTimeoutMilliseconds)
+        {
+            throw new ArgumentException(
+                $"Tool argument 'timeoutMs' must be between 1000 and {MaxTimeoutMilliseconds}.",
+                nameof(requested));
+        }
+
+        return TimeSpan.FromMilliseconds(requested.Value);
+    }
 
     public static Encoding ResolveEncoding(string? requested) => requested?.Trim().ToLowerInvariant() switch
     {
