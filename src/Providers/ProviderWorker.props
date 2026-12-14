@@ -27,5 +27,8 @@
   <PropertyGroup>
     <Description>$(AssemblyName) $(WorkerProtocolDisplayName) Provider 工作进程</Description>
     <UsePublishAotCross>true</UsePublishAotCross>
+    <!-- Worker 的全部 JSON 契约均由源生成上下文提供，不依赖反射；关闭反射扫描可让裁剪器删除仅为反射痕迹保留的代码。
+         宿主 CLI 依赖 SQLitePCL 的模块初始化器反射，不能关闭，因此只在 Worker 上设置。 -->
+    <IlcScanReflection>false</IlcScanReflection>
   </PropertyGroup>
 </Project>

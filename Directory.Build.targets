@@ -6,7 +6,8 @@
     <SelfContained>true</SelfContained>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <OptimizationPreference>Size</OptimizationPreference>
-    <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
+    <!-- ILCompiler 读取的是 StackTraceSupport，不是 IlcGenerateStackTraceData；后者不生效，异常堆栈仍会生成。 -->
+    <StackTraceSupport>false</StackTraceSupport>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
