@@ -9,8 +9,6 @@ namespace Madorin.AI.Runtime.Tools.Builtin;
 /// <summary>Resolves built-in tool arguments into a fail-closed, side-effect-free consent scope.</summary>
 public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
 {
-    private const long DefaultMaxHttpResponseBytes = 1024 * 1024;
-
     public ToolConsentScopeResolution Resolve(
         ToolInvocation invocation,
         ToolDescriptor descriptor,
@@ -59,14 +57,6 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
         string workspaceRoot) => toolId switch
         {
             BuiltinToolRegistry.FileInspectToolId => InspectScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.FileListToolId => FileReadScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetOptionalString(arguments, "path") ?? ".",
-                "directory listing"),
-            BuiltinToolRegistry.FileStatusToolId => FileReadScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetRequiredString(arguments, "path"),
-                "path metadata"),
             BuiltinToolRegistry.FileReadToolId => FileReadScope(
                 workspaceRoot,
                 BuiltinFsToolExecutor.GetRequiredString(arguments, "path"),
@@ -80,13 +70,6 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
                 BuiltinFsToolExecutor.GetRequiredString(arguments, "path"),
                 "bounded text search"),
             BuiltinToolRegistry.FileWriteToolId => WriteMergedScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.FileAppendToolId => FileModifyScope(
-                workspaceRoot,
-                arguments,
-                "append text"),
-            BuiltinToolRegistry.DirectoryCreateToolId => DirectoryCreateScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetRequiredString(arguments, "path")),
             BuiltinToolRegistry.FileCopyToolId => FileCopyScope(workspaceRoot, arguments),
             BuiltinToolRegistry.FileMoveToolId => FileMoveScope(workspaceRoot, arguments),
             BuiltinToolRegistry.FileDeleteToolId => FileDeleteScope(workspaceRoot, arguments),
@@ -96,11 +79,7 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
                 "edit lines"),
             BuiltinToolRegistry.MemoryReadToolId => MemoryScope(arguments, "read memory", canGrantForRun: true),
             BuiltinToolRegistry.MemoryWriteToolId => MemoryWriteScope(arguments),
-            BuiltinToolRegistry.MemoryAppendToolId => MemoryScope(arguments, "append memory lines"),
-            BuiltinToolRegistry.MemoryUpdateToolId => MemoryScope(arguments, "update memory lines"),
-            BuiltinToolRegistry.MemoryDeleteToolId => MemoryScope(arguments, "delete memory lines"),
             BuiltinToolRegistry.CommandToolId => CommandScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.HttpRequestToolId => HttpScope(arguments),
             BuiltinToolRegistry.DelegateToAgentToolId => Create(
                 "agent:delegate",
                 "delegate task to agent",
@@ -371,28 +350,6 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
             canGrantForRun: true) with { CommandWorkingDirectory = workingDirectory };
     }
 
-    private static ToolRequestedScope HttpScope(JsonElement arguments)
-    {
-        var method = BuiltinHttpToolExecutor.ParseMethod(
-            BuiltinHttpToolExecutor.GetRequiredString(arguments, "method"));
-        var uri = BuiltinHttpToolExecutor.ParseAndValidateRequestUri(
-            BuiltinHttpToolExecutor.GetRequiredString(arguments, "url"));
-        var headers = BuiltinHttpToolExecutor.ParseHeaders(arguments);
-        var body = BuiltinHttpToolExecutor.GetOptionalString(arguments, "body");
-        var path = string.IsNullOrEmpty(uri.AbsolutePath) ? "/" : uri.AbsolutePath;
-        return Create(
-            $"http:{uri.Scheme}://{uri.IdnHost}:{uri.Port}{path}",
-            $"{method.Method}; {headers.Count} headers; body {body?.Length ?? 0} characters",
-            networkPolicy: new NetworkPolicy(
-                DenyAll: false,
-                AllowedHosts: [uri.IdnHost],
-                AllowedSchemes: [uri.Scheme],
-                AllowedPorts: [uri.Port],
-                AllowedAddressRanges: null,
-                MaxRedirects: 0,
-                MaxResponseBytes: DefaultMaxHttpResponseBytes));
-    }
-
     private static string ResolvePath(
         string workspaceRoot,
         JsonElement arguments,
@@ -416,7 +373,6 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
         string[]? allowedExecutables = null,
         string[]? allowedEnvironmentVariables = null,
         bool allowPowerShell = false,
-        NetworkPolicy? networkPolicy = null,
         bool canGrantForRun = false) =>
         new(
             targetSummary,
@@ -429,7 +385,7 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
             Normalize(allowedExecutables),
             Normalize(allowedEnvironmentVariables),
             allowPowerShell,
-            networkPolicy ?? new NetworkPolicy(true, []),
+            new NetworkPolicy(true, []),
             canGrantForRun);
 
     private static string[] Normalize(string[]? values) =>

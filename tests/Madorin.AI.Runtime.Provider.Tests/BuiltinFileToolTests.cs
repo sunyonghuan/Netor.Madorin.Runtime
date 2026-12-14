@@ -91,8 +91,8 @@ public sealed class BuiltinFileToolTests
 
         var mkdir = await ExecuteAsync(
             executor,
-            BuiltinToolRegistry.DirectoryCreateToolId,
-            """{"path":"docs"}""",
+            BuiltinToolRegistry.FileWriteToolId,
+            """{"path":"docs","mode":"mkdir"}""",
             permission);
         Assert.IsTrue(mkdir.Success, mkdir.Error);
 
@@ -105,8 +105,8 @@ public sealed class BuiltinFileToolTests
 
         var status = await ExecuteAsync(
             executor,
-            BuiltinToolRegistry.FileStatusToolId,
-            """{"path":"docs/data.txt","encoding":"utf-8"}""",
+            BuiltinToolRegistry.FileInspectToolId,
+            """{"path":"docs/data.txt","mode":"stat"}""",
             permission);
         Assert.IsTrue(status.Success, status.Error);
         using (var output = JsonDocument.Parse(status.OutputJson!))
@@ -359,8 +359,8 @@ public sealed class BuiltinFileToolTests
 
         var result = await ExecuteAsync(
             new BuiltinFsToolExecutor(),
-            BuiltinToolRegistry.FileAppendToolId,
-            $$"""{"path":"append.txt","content":"two\n","encoding":"utf-8","expectedHash":"{{hash}}"}""",
+            BuiltinToolRegistry.FileWriteToolId,
+            $$"""{"path":"append.txt","mode":"append","content":"two\n","encoding":"utf-8","expectedHash":"{{hash}}"}""",
             CreatePermission(allowOverwrite: true));
 
         Assert.IsTrue(result.Success, result.Error);
@@ -407,12 +407,12 @@ public sealed class BuiltinFileToolTests
         var results = await Task.WhenAll(
             ExecuteAsync(
                 first,
-                BuiltinToolRegistry.FileAppendToolId,
+                BuiltinToolRegistry.FileWriteToolId,
                 CreateAppendArguments(hash, "first\n"),
                 permission),
             ExecuteAsync(
                 second,
-                BuiltinToolRegistry.FileAppendToolId,
+                BuiltinToolRegistry.FileWriteToolId,
                 CreateAppendArguments(hash, "second\n"),
                 permission));
 
@@ -495,7 +495,7 @@ public sealed class BuiltinFileToolTests
         var permission = CreatePermission(allowOverwrite: true);
         var failure = await ExecuteAsync(
             executor,
-            BuiltinToolRegistry.FileAppendToolId,
+            BuiltinToolRegistry.FileWriteToolId,
             CreateAppendArguments(new string('0', 64), "lost\n", "failure.txt"),
             permission);
         Assert.IsFalse(failure.Success);
@@ -503,7 +503,7 @@ public sealed class BuiltinFileToolTests
         var hash = await ComputeHashAsync(path);
         var success = await ExecuteAsync(
             executor,
-            BuiltinToolRegistry.FileAppendToolId,
+            BuiltinToolRegistry.FileWriteToolId,
             CreateAppendArguments(hash, "after\n", "failure.txt"),
             permission);
 
@@ -636,6 +636,7 @@ public sealed class BuiltinFileToolTests
         {
             writer.WriteStartObject();
             writer.WriteString("path", path);
+            writer.WriteString("mode", "append");
             writer.WriteString("content", content);
             writer.WriteString("encoding", "utf-8");
             writer.WriteString("expectedHash", hash);

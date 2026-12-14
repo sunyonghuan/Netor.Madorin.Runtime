@@ -42,11 +42,11 @@ internal static class Scenarios
         {
             return "The three marker directories exist. Call mcli_agent_job_create_many ONCE with " +
                 "jobs=[{agentName:search-a,task:'" + tasks[0] + "',createIfMissing:true,temporary:true," +
-                "allowedToolIds:[mcli_fs_read,mcli_fs_list,mcli_fs_inspect]}," +
+                "allowedToolIds:[mcli_fs_read,mcli_fs_inspect]}," +
                 "{agentName:search-b,task:'" + tasks[1] + "',createIfMissing:true,temporary:true," +
-                "allowedToolIds:[mcli_fs_read,mcli_fs_list,mcli_fs_inspect]}," +
+                "allowedToolIds:[mcli_fs_read,mcli_fs_inspect]}," +
                 "{agentName:search-c,task:'" + tasks[2] + "',createIfMissing:true,temporary:true," +
-                "allowedToolIds:[mcli_fs_read,mcli_fs_list,mcli_fs_inspect]}]. " +
+                "allowedToolIds:[mcli_fs_read,mcli_fs_inspect]}]. " +
                 "Call mcli_agent_job_wait with all three IDs, then mcli_agent_job_result with the same IDs.";
         }
 

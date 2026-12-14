@@ -11,10 +11,7 @@ public sealed class BuiltinMemoryToolExecutor(MemoryFileService memoryFileServic
 
     public bool CanExecute(string toolId) =>
         toolId is BuiltinToolRegistry.MemoryReadToolId
-            or BuiltinToolRegistry.MemoryWriteToolId
-            or BuiltinToolRegistry.MemoryAppendToolId
-            or BuiltinToolRegistry.MemoryUpdateToolId
-            or BuiltinToolRegistry.MemoryDeleteToolId;
+            or BuiltinToolRegistry.MemoryWriteToolId;
 
     public async Task<ToolResult> ExecuteAsync(
         ToolInvocation invocation,
@@ -45,12 +42,6 @@ public sealed class BuiltinMemoryToolExecutor(MemoryFileService memoryFileServic
                     await ReadAsync(invocation, arguments.RootElement, ct).ConfigureAwait(false),
                 BuiltinToolRegistry.MemoryWriteToolId =>
                     await WriteAsync(invocation, arguments.RootElement, ct).ConfigureAwait(false),
-                BuiltinToolRegistry.MemoryAppendToolId =>
-                    await AppendAsync(invocation, arguments.RootElement, ct).ConfigureAwait(false),
-                BuiltinToolRegistry.MemoryUpdateToolId =>
-                    await UpdateAsync(invocation, arguments.RootElement, ct).ConfigureAwait(false),
-                BuiltinToolRegistry.MemoryDeleteToolId =>
-                    await DeleteAsync(invocation, arguments.RootElement, ct).ConfigureAwait(false),
                 _ => Failure(invocation, "The memory tool is not implemented.")
             };
         }
@@ -188,27 +179,16 @@ public sealed class BuiltinMemoryToolExecutor(MemoryFileService memoryFileServic
         var output = ToolJson.Write(writer =>
         {
             writer.WriteStartObject();
-            if (string.Equals(
-                    invocation.ToolId,
-                    BuiltinToolRegistry.MemoryWriteToolId,
-                    StringComparison.Ordinal))
-            {
-                writer.WriteBoolean("written", true);
-                writer.WriteString(
-                    "operation",
-                    action switch
-                    {
-                        "appended" => "append",
-                        "updated" => "update",
-                        "deleted" => "delete",
-                        _ => action
-                    });
-            }
-            else
-            {
-                writer.WriteBoolean(action, true);
-            }
-
+            writer.WriteBoolean("written", true);
+            writer.WriteString(
+                "operation",
+                action switch
+                {
+                    "appended" => "append",
+                    "updated" => "update",
+                    "deleted" => "delete",
+                    _ => action
+                });
             writer.WriteNumber("lineCount", MemoryFileService.SplitLines(snapshot.Content).Count);
             writer.WriteString("hash", snapshot.Hash);
             writer.WriteString("appliesFrom", "nextInvocation");
@@ -308,10 +288,7 @@ public sealed class BuiltinMemoryToolExecutor(MemoryFileService memoryFileServic
     }
 
     private static bool IsWriteTool(string toolId) =>
-        toolId is BuiltinToolRegistry.MemoryWriteToolId
-            or BuiltinToolRegistry.MemoryAppendToolId
-            or BuiltinToolRegistry.MemoryUpdateToolId
-            or BuiltinToolRegistry.MemoryDeleteToolId;
+        toolId is BuiltinToolRegistry.MemoryWriteToolId;
 
     private static bool HasValidApproval(ToolInvocation invocation) =>
         invocation.PermissionContext is { } permission

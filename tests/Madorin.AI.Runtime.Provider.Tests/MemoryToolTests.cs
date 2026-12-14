@@ -11,10 +11,7 @@ namespace Madorin.AI.Runtime.Provider.Tests;
 [TestClass]
 public sealed class MemoryToolTests
 {
-    private static readonly string?[] AppendScopes = ["global", "project"];
     private static readonly string?[] ReadScopes = ["global", "project"];
-    private static readonly string[] UpdateRequired = ["scope", "startLine", "endLine", "lines", "expectedHash"];
-    private static readonly string[] DeleteRequired = ["scope", "startLine", "endLine", "expectedHash"];
 
     private string _root = null!;
 
@@ -48,28 +45,13 @@ public sealed class MemoryToolTests
             [BuiltinToolRegistry.MemoryReadToolId]));
         var write = Assert.ContainsSingle(registry.GetTools(
             [BuiltinToolRegistry.MemoryWriteToolId]));
-        var append = Assert.ContainsSingle(registry.GetTools(
-            [BuiltinToolRegistry.MemoryAppendToolId]));
-        var update = Assert.ContainsSingle(registry.GetTools(
-            [BuiltinToolRegistry.MemoryUpdateToolId]));
-        var delete = Assert.ContainsSingle(registry.GetTools(
-            [BuiltinToolRegistry.MemoryDeleteToolId]));
 
         Assert.IsFalse(read.RequiresApproval);
         Assert.IsTrue(write.RequiresApproval);
-        Assert.IsTrue(append.RequiresApproval);
-        Assert.IsTrue(update.RequiresApproval);
-        Assert.IsTrue(delete.RequiresApproval);
         Assert.IsTrue(advertised.Any(static tool =>
             tool.ToolId == BuiltinToolRegistry.MemoryWriteToolId));
-        Assert.IsFalse(advertised.Any(static tool =>
-            tool.ToolId == BuiltinToolRegistry.MemoryAppendToolId));
         using var readInput = JsonDocument.Parse(read.InputSchemaJson);
         using var readOutput = JsonDocument.Parse(read.OutputSchemaJson);
-        using var appendInput = JsonDocument.Parse(append.InputSchemaJson);
-        using var appendOutput = JsonDocument.Parse(append.OutputSchemaJson);
-        using var updateInput = JsonDocument.Parse(update.InputSchemaJson);
-        using var deleteInput = JsonDocument.Parse(delete.InputSchemaJson);
         CollectionAssert.AreEquivalent(
             ReadScopes,
             readInput.RootElement
@@ -82,36 +64,6 @@ public sealed class MemoryToolTests
         Assert.IsTrue(readOutput.RootElement
             .GetProperty("properties")
             .TryGetProperty("hash", out _));
-        CollectionAssert.AreEquivalent(
-            AppendScopes,
-            appendInput.RootElement
-                .GetProperty("properties")
-                .GetProperty("scope")
-                .GetProperty("enum")
-                .EnumerateArray()
-                .Select(static item => item.GetString())
-                .ToArray());
-        Assert.AreEqual(
-            "nextInvocation",
-            appendOutput.RootElement
-                .GetProperty("properties")
-                .GetProperty("appliesFrom")
-                .GetProperty("const")
-                .GetString());
-        CollectionAssert.AreEquivalent(
-            UpdateRequired,
-            updateInput.RootElement
-                .GetProperty("required")
-                .EnumerateArray()
-                .Select(static item => item.GetString())
-                .ToArray());
-        CollectionAssert.AreEquivalent(
-            DeleteRequired,
-            deleteInput.RootElement
-                .GetProperty("required")
-                .EnumerateArray()
-                .Select(static item => item.GetString())
-                .ToArray());
     }
 
     [TestMethod]
@@ -157,8 +109,8 @@ public sealed class MemoryToolTests
         var service = CreateMemoryService();
         var executor = new BuiltinMemoryToolExecutor(service);
         var invocation = CreateInvocation(
-            BuiltinToolRegistry.MemoryAppendToolId,
-            "{\"scope\":\"global\",\"lines\":[\"- Do not write\"],\"expectedHash\":null}");
+            BuiltinToolRegistry.MemoryWriteToolId,
+            "{\"scope\":\"global\",\"operation\":\"append\",\"lines\":[\"- Do not write\"],\"expectedHash\":null}");
 
         var result = await executor.ExecuteAsync(
             invocation,
@@ -190,8 +142,8 @@ public sealed class MemoryToolTests
             repository,
             outbox);
         var invocation = CreateInvocation(
-            BuiltinToolRegistry.MemoryAppendToolId,
-            "{\"scope\":\"global\",\"lines\":[\"- Approved rule\"],\"expectedHash\":null}");
+            BuiltinToolRegistry.MemoryWriteToolId,
+            "{\"scope\":\"global\",\"operation\":\"append\",\"lines\":[\"- Approved rule\"],\"expectedHash\":null}");
 
         var unapproved = await gateway.ExecuteAsync(
             invocation,
@@ -206,7 +158,8 @@ public sealed class MemoryToolTests
         Assert.AreEqual(ToolGatewayResultKind.Success, approved.Kind);
         Assert.IsNotNull(approved.Result);
         using var output = JsonDocument.Parse(approved.Result.OutputJson!);
-        Assert.IsTrue(output.RootElement.GetProperty("appended").GetBoolean());
+        Assert.IsTrue(output.RootElement.GetProperty("written").GetBoolean());
+        Assert.AreEqual("append", output.RootElement.GetProperty("operation").GetString());
         Assert.AreEqual(
             "nextInvocation",
             output.RootElement.GetProperty("appliesFrom").GetString());
@@ -237,8 +190,8 @@ public sealed class MemoryToolTests
             TestContext.CancellationToken);
 
         var updateInvocation = CreateInvocation(
-            BuiltinToolRegistry.MemoryUpdateToolId,
-            $"{{\"scope\":\"project\",\"startLine\":2,\"endLine\":3,\"lines\":[\"- Updated one\",\"- Updated two\"],\"expectedHash\":\"{originalHash}\"}}")
+            BuiltinToolRegistry.MemoryWriteToolId,
+            $"{{\"scope\":\"project\",\"operation\":\"update\",\"startLine\":2,\"endLine\":3,\"lines\":[\"- Updated one\",\"- Updated two\"],\"expectedHash\":\"{originalHash}\"}}")
             with { PermissionContext = CreatePermission("update-call") };
         var updateResult = await executor.ExecuteAsync(
             updateInvocation,
@@ -254,8 +207,8 @@ public sealed class MemoryToolTests
             MemoryScope.Project,
             TestContext.CancellationToken);
         var deleteInvocation = CreateInvocation(
-            BuiltinToolRegistry.MemoryDeleteToolId,
-            $"{{\"scope\":\"project\",\"startLine\":2,\"endLine\":3,\"expectedHash\":\"{updateHash}\"}}")
+            BuiltinToolRegistry.MemoryWriteToolId,
+            $"{{\"scope\":\"project\",\"operation\":\"delete\",\"startLine\":2,\"endLine\":3,\"expectedHash\":\"{updateHash}\"}}")
             with { PermissionContext = CreatePermission("delete-call") };
         var deleteResult = await executor.ExecuteAsync(
             deleteInvocation,
@@ -277,8 +230,8 @@ public sealed class MemoryToolTests
             TestContext.CancellationToken);
         var executor = new BuiltinMemoryToolExecutor(service);
         var invocation = CreateInvocation(
-            BuiltinToolRegistry.MemoryUpdateToolId,
-            "{\"scope\":\"project\",\"startLine\":2,\"endLine\":2,\"lines\":[\"- Changed\"],\"expectedHash\":\"stale\"}")
+            BuiltinToolRegistry.MemoryWriteToolId,
+            "{\"scope\":\"project\",\"operation\":\"update\",\"startLine\":2,\"endLine\":2,\"lines\":[\"- Changed\"],\"expectedHash\":\"stale\"}")
             with { PermissionContext = CreatePermission("update-call") };
 
         var result = await executor.ExecuteAsync(
@@ -371,10 +324,7 @@ public sealed class MemoryToolTests
         private static readonly string[] MemoryToolIds =
         [
             BuiltinToolRegistry.MemoryReadToolId,
-            BuiltinToolRegistry.MemoryWriteToolId,
-            BuiltinToolRegistry.MemoryAppendToolId,
-            BuiltinToolRegistry.MemoryUpdateToolId,
-            BuiltinToolRegistry.MemoryDeleteToolId
+            BuiltinToolRegistry.MemoryWriteToolId
         ];
 
         private readonly IReadOnlyList<ToolDescriptor> _tools =

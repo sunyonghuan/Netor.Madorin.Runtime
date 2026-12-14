@@ -49,7 +49,7 @@ try
         "--timeout", "600", "--no-stream", "--output-format", "json", "--allow-tools",
         "mcli_expert_create_plan,mcli_expert_execute_step,mcli_expert_get_plan,mcli_expert_update_step_status," +
         "mcli_delegate_agent,mcli_agent_job_create_many,mcli_agent_job_wait,mcli_agent_job_result," +
-        "mcli_fs_write,mcli_fs_read,mcli_fs_inspect,mcli_fs_list" })
+        "mcli_fs_write,mcli_fs_read,mcli_fs_inspect" })
     {
         start.ArgumentList.Add(argument);
     }

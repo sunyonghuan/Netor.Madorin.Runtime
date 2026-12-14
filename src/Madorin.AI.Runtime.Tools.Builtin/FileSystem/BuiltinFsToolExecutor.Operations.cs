@@ -47,16 +47,10 @@ public sealed partial class BuiltinFsToolExecutor
         return invocation.ToolId switch
         {
             BuiltinToolRegistry.FileInspectToolId => PrepareInspect(invocation, arguments, policy),
-            BuiltinToolRegistry.FileListToolId => PrepareList(invocation, arguments, policy),
-            BuiltinToolRegistry.FileStatusToolId => PrepareStatus(invocation, arguments, policy),
             BuiltinToolRegistry.FileReadToolId => PrepareRead(invocation, arguments, policy),
             BuiltinToolRegistry.FileAttachToolId => PrepareAttach(invocation, arguments, policy),
             BuiltinToolRegistry.FileWriteToolId =>
                 PrepareWriteMerged(invocation, arguments, permission, policy),
-            BuiltinToolRegistry.FileAppendToolId =>
-                PrepareAppend(invocation, arguments, permission, policy),
-            BuiltinToolRegistry.DirectoryCreateToolId =>
-                PrepareDirectoryCreate(invocation, arguments, policy),
             BuiltinToolRegistry.FileCopyToolId =>
                 PrepareCopy(invocation, arguments, permission, policy),
             BuiltinToolRegistry.FileMoveToolId =>
@@ -122,8 +116,7 @@ public sealed partial class BuiltinFsToolExecutor
                 }
             }
         }
-        else if (toolId is BuiltinToolRegistry.FileAppendToolId
-            or BuiltinToolRegistry.FileEditToolId)
+        else if (toolId == BuiltinToolRegistry.FileEditToolId)
         {
             if (!permission.AllowOverwrite)
             {
@@ -178,9 +171,7 @@ public sealed partial class BuiltinFsToolExecutor
 
     private static bool IsMutationTool(string toolId) =>
         toolId is BuiltinToolRegistry.FileWriteToolId
-            or BuiltinToolRegistry.FileAppendToolId
             or BuiltinToolRegistry.FileEditToolId
-            or BuiltinToolRegistry.DirectoryCreateToolId
             or BuiltinToolRegistry.FileCopyToolId
             or BuiltinToolRegistry.FileMoveToolId
             or BuiltinToolRegistry.FileDeleteToolId;

@@ -107,7 +107,6 @@ public sealed class BuiltinToolConsentScopeResolverTests
     [DataRow(BuiltinToolRegistry.FileReadToolId, "{\"path\":\"\\\\server\\share\\file.txt\"}")]
     [DataRow(BuiltinToolRegistry.FileReadToolId, "{\"path\":\"\\\\?\\C:\\Windows\\win.ini\"}")]
     [DataRow(BuiltinToolRegistry.CommandToolId, "{\"fileName\":\"tools/dotnet\"}")]
-    [DataRow(BuiltinToolRegistry.HttpRequestToolId, "{\"method\":\"GET\",\"url\":\"https://user:password@example.test/data\"}")]
     public void Resolve_UnsafeOrDynamicTarget_FailsClosed(string toolId, string argumentsJson)
     {
         var resolution = Resolve(toolId, argumentsJson);
@@ -170,9 +169,6 @@ public sealed class BuiltinToolConsentScopeResolverTests
         var safeProcess = Resolve(
             BuiltinToolRegistry.CommandToolId,
             """{"script":"dotnet --info"}""");
-        var http = Resolve(
-            BuiltinToolRegistry.HttpRequestToolId,
-            """{"method":"POST","url":"https://example.test:8443/orders","headers":{"Authorization":"Bearer secret-token"},"body":"secret-body"}""");
 
         Assert.IsTrue(process.IsSuccess, process.Error);
         Assert.IsNotNull(process.Scope);
@@ -189,20 +185,6 @@ public sealed class BuiltinToolConsentScopeResolverTests
         Assert.IsNotNull(safeProcess.Scope);
         Assert.IsTrue(safeProcess.Scope.CanGrantForRun);
         Assert.AreEqual(process.Scope.CommandWorkingDirectory, safeProcess.Scope.CommandWorkingDirectory);
-
-        Assert.IsTrue(http.IsSuccess, http.Error);
-        Assert.IsNotNull(http.Scope);
-        Assert.AreEqual("http:https://example.test:8443/orders", http.Scope.TargetSummary);
-        Assert.AreEqual("POST; 1 headers; body 11 characters", http.Scope.DetailSummary);
-        Assert.IsFalse(http.Scope.CanGrantForRun);
-        Assert.IsFalse(http.Scope.NetworkPolicy.DenyAll);
-        Assert.HasCount(1, http.Scope.NetworkPolicy.AllowedHosts);
-        Assert.AreEqual("example.test", http.Scope.NetworkPolicy.AllowedHosts[0]);
-        Assert.IsNotNull(http.Scope.NetworkPolicy.AllowedPorts);
-        Assert.HasCount(1, http.Scope.NetworkPolicy.AllowedPorts);
-        Assert.AreEqual(8443, http.Scope.NetworkPolicy.AllowedPorts[0]);
-        Assert.DoesNotContain("secret", http.Scope.DetailSummary, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("Authorization", http.Scope.DetailSummary, StringComparison.Ordinal);
     }
 
     [TestMethod]
@@ -211,33 +193,11 @@ public sealed class BuiltinToolConsentScopeResolverTests
         var read = Resolve(
             BuiltinToolRegistry.MemoryReadToolId,
             """{"scope":"project"}""");
-        var append = Resolve(
-            BuiltinToolRegistry.MemoryAppendToolId,
-            """{"scope":"project","lines":["- never print this memory value"],"expectedHash":null}""");
-        var update = Resolve(
-            BuiltinToolRegistry.MemoryUpdateToolId,
-            """{"scope":"project","startLine":1,"endLine":1,"lines":["- changed"],"expectedHash":"hash"}""");
-        var delete = Resolve(
-            BuiltinToolRegistry.MemoryDeleteToolId,
-            """{"scope":"project","startLine":1,"endLine":2,"expectedHash":"hash"}""");
 
         Assert.IsTrue(read.IsSuccess, read.Error);
         Assert.IsNotNull(read.Scope);
         Assert.AreEqual("memory:project", read.Scope.TargetSummary);
         Assert.IsTrue(read.Scope.CanGrantForRun);
-
-        Assert.IsTrue(append.IsSuccess, append.Error);
-        Assert.IsNotNull(append.Scope);
-        Assert.AreEqual("memory:project", append.Scope.TargetSummary);
-        Assert.AreEqual("append memory lines", append.Scope.DetailSummary);
-        Assert.IsFalse(append.Scope.CanGrantForRun);
-        Assert.DoesNotContain("never print", append.Scope.DetailSummary, StringComparison.Ordinal);
-        Assert.IsTrue(update.IsSuccess, update.Error);
-        Assert.AreEqual("memory:project", update.Scope!.TargetSummary);
-        Assert.IsFalse(update.Scope.CanGrantForRun);
-        Assert.IsTrue(delete.IsSuccess, delete.Error);
-        Assert.AreEqual("memory:project", delete.Scope!.TargetSummary);
-        Assert.IsFalse(delete.Scope.CanGrantForRun);
 
         var write = Resolve(
             BuiltinToolRegistry.MemoryWriteToolId,

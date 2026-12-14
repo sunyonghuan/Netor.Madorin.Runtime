@@ -7,24 +7,16 @@ public sealed class BuiltinToolRegistry : IBuiltinToolRegistry
 {
     public const string MemoryReadToolId = "mcli_memory_read";
     public const string MemoryWriteToolId = "mcli_memory_write";
-    public const string MemoryAppendToolId = "mcli_memory_append";
-    public const string MemoryUpdateToolId = "mcli_memory_update";
-    public const string MemoryDeleteToolId = "mcli_memory_delete";
     public const string FileInspectToolId = "mcli_fs_inspect";
-    public const string FileListToolId = "mcli_fs_list";
-    public const string FileStatusToolId = "mcli_fs_stat";
     public const string FileReadToolId = "mcli_fs_read";
     public const string FileAttachToolId = "mcli_fs_attach";
     public const string FileWriteToolId = "mcli_fs_write";
-    public const string FileAppendToolId = "mcli_fs_append";
-    public const string DirectoryCreateToolId = "mcli_fs_mkdir";
     public const string FileCopyToolId = "mcli_fs_copy";
     public const string FileMoveToolId = "mcli_fs_move";
     public const string FileDeleteToolId = "mcli_fs_delete";
     public const string FileSearchToolId = "mcli_fs_search";
     public const string FileEditToolId = "mcli_fs_edit";
     public const string CommandToolId = CommandToolAuthorization.ToolId;
-    public const string HttpRequestToolId = "mcli_http";
     public const string DelegateToAgentToolId = "mcli_delegate_agent";
     public const string AgentJobCreateToolId = "mcli_agent_job_create";
     public const string AgentJobCreateManyToolId = "mcli_agent_job_create_many";
@@ -173,16 +165,6 @@ public sealed class BuiltinToolRegistry : IBuiltinToolRegistry
             IsIdempotent: false,
             TimeoutSeconds: 300),
         new(
-            HttpRequestToolId,
-            "mcli",
-            "HTTP request",
-            "Sends an allowed HTTP request.",
-            """{"type":"object","properties":{"method":{"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},"url":{"type":"string"},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{"type":"string"}},"required":["method","url"],"additionalProperties":false}""",
-            """{"type":"object","properties":{"statusCode":{"type":"integer"},"headers":{"type":"object"},"body":{"type":"string"},"mediaType":{"type":["string","null"]}},"required":["statusCode","headers","body","mediaType"],"additionalProperties":false}""",
-            Capabilities: ["network.access"],
-            Risk: ToolRiskLevel.Network,
-            IsIdempotent: false),
-        new(
             DelegateToAgentToolId,
             "mcli",
             "Delegate to agent",
@@ -328,8 +310,7 @@ public sealed class BuiltinToolRegistry : IBuiltinToolRegistry
             SupportedModes: new[] { "expert" })
     ]);
 
-    private static readonly IReadOnlyList<ToolDescriptor> Tools = Array.AsReadOnly(
-        [.. AdvertisedTools, .. BuiltinToolAliasCatalog.Tools]);
+    private static readonly IReadOnlyList<ToolDescriptor> Tools = AdvertisedTools;
 
     public string CatalogVersion => "3.5.3";
 

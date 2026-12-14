@@ -150,7 +150,6 @@ internal sealed class RuntimeExecutionCore(
         {
             new BuiltinFsToolExecutor(_memoryFiles.WorkspaceMutationLock, _resultBlobStore),
             new BuiltinCommandToolExecutor(),
-            new BuiltinHttpToolExecutor(),
             new BuiltinMemoryToolExecutor(_memoryFiles),
             new BuiltinDelegateAgentToolExecutor(),
             new BuiltinAgentJobToolExecutor(agentJobCoordinator),

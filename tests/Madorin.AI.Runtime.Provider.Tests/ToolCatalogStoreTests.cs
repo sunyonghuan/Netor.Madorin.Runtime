@@ -64,13 +64,13 @@ public sealed class ToolCatalogStoreTests
         Assert.IsTrue(first.TryGetTool(BuiltinToolRegistry.MemoryReadToolId, out _));
         Assert.IsTrue(second.TryGetTool(BuiltinToolRegistry.MemoryReadToolId, out _));
         Assert.IsTrue(first.TryGetTool(BuiltinToolRegistry.MemoryWriteToolId, out _));
-        Assert.IsTrue(first.TryGetTool(BuiltinToolRegistry.MemoryAppendToolId, out _));
+        Assert.IsFalse(first.TryGetTool("mcli_memory_append", out _));
         Assert.IsTrue(first.Tools.Any(static tool =>
             tool.ToolId == BuiltinToolRegistry.MemoryWriteToolId));
         Assert.IsFalse(first.Tools.Any(static tool =>
-            tool.ToolId == BuiltinToolRegistry.MemoryAppendToolId));
+            tool.ToolId == "mcli_memory_append"));
         Assert.IsFalse(first.Tools.Any(static tool =>
-            tool.ToolId == BuiltinToolRegistry.FileListToolId));
+            tool.ToolId == "mcli_fs_list"));
         Assert.IsTrue(first.Tools.Any(static tool =>
             tool.ToolId == BuiltinToolRegistry.FileInspectToolId));
     }

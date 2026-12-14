@@ -25,13 +25,9 @@ public sealed partial class BuiltinFsToolExecutor : IToolExecutor
 
     public bool CanExecute(string toolId) =>
         string.Equals(toolId, BuiltinToolRegistry.FileInspectToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileListToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileStatusToolId, StringComparison.Ordinal)
         || string.Equals(toolId, BuiltinToolRegistry.FileReadToolId, StringComparison.Ordinal)
         || string.Equals(toolId, BuiltinToolRegistry.FileAttachToolId, StringComparison.Ordinal)
         || string.Equals(toolId, BuiltinToolRegistry.FileWriteToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileAppendToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.DirectoryCreateToolId, StringComparison.Ordinal)
         || string.Equals(toolId, BuiltinToolRegistry.FileCopyToolId, StringComparison.Ordinal)
         || string.Equals(toolId, BuiltinToolRegistry.FileMoveToolId, StringComparison.Ordinal)
         || string.Equals(toolId, BuiltinToolRegistry.FileDeleteToolId, StringComparison.Ordinal)

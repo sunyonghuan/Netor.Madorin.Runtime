@@ -19,7 +19,6 @@ internal static class TemporaryAgentFactory
     private static readonly HashSet<string> DangerousTools = new(StringComparer.Ordinal)
     {
         "mcli_command",
-        "mcli_http",
         "mcli_fs_copy",
         "mcli_fs_move",
         "mcli_memory_write",
