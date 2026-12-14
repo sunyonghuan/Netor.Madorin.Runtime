@@ -128,4 +128,90 @@ public sealed class DeepSeekWorkerProcessTests
         Assert.AreEqual(0.9, body.RootElement.GetProperty("top_p").GetDouble());
         Assert.AreEqual("END", body.RootElement.GetProperty("stop")[0].GetString());
     }
+
+    /// <summary>
+    /// DeepSeek 要求工具调用多轮中的每条 assistant 消息都带 reasoning_content，缺失会返回 400。
+    /// 只有最后一条带 tool_calls 的 assistant 写入真实思考内容，其余写空字符串。
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Supervisor_ReasoningIsEchoedOnEveryAssistantMessage()
+    {
+        await using var server = await FakeProviderServer.StartAsync(
+            _ => ProviderProtocolScripts.NormalText(ProviderAdapterKind.OpenAICompatible),
+            TestContext.CancellationToken);
+        await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
+        var adapter = supervisor.CreateAdapter(
+            "DeepSeek",
+            new ProviderConnectionConfig(
+                ProviderId: "deepseek",
+                Protocol: "DeepSeek",
+                BaseUrl: server.BaseAddress.AbsoluteUri.TrimEnd('/'),
+                ApiKey: "test-key"));
+
+        using var arguments = JsonDocument.Parse("""{"path":"a.txt"}""");
+        var messages = new[]
+        {
+            new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("read a.txt")]),
+            new RuntimeProviderMessage(
+                RuntimeProviderRoles.Assistant,
+                [
+                    new ReasoningContentBlock("first-thought"),
+                    new ToolCallContentBlock("call-1", "tool-1", "read_file", arguments.RootElement.Clone())
+                ]),
+            new RuntimeProviderMessage(
+                RuntimeProviderRoles.Tool,
+                [new ToolResultContentBlock("call-1", "tool-1", true, [new TextContentBlock("contents")])]),
+            new RuntimeProviderMessage(
+                RuntimeProviderRoles.Assistant,
+                [
+                    new ReasoningContentBlock("second-thought"),
+                    new ToolCallContentBlock("call-2", "tool-1", "read_file", arguments.RootElement.Clone())
+                ]),
+            new RuntimeProviderMessage(
+                RuntimeProviderRoles.Tool,
+                [new ToolResultContentBlock("call-2", "tool-1", true, [new TextContentBlock("more")])]),
+            new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("continue")])
+        };
+
+        await foreach (var _ in adapter.CompleteStreamingAsync(
+                           new RuntimeProviderRequest(
+                               "inv-reasoning",
+                               "agent-process",
+                               "deepseek",
+                               "deepseek-chat",
+                               messages,
+                               Tools:
+                               [
+                                   new ToolDescriptor(
+                                       "tool-1", "builtin", "read_file", "Read a file",
+                                       """{"type":"object"}""")
+                               ],
+                               CancellationToken: TestContext.CancellationToken),
+                           TestContext.CancellationToken))
+        {
+        }
+
+        using var body = JsonDocument.Parse(Assert.ContainsSingle(server.Requests).Body);
+        var serialized = body.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+
+        // 每条 assistant 消息都必须带 reasoning_content，否则 DeepSeek 直接返回 400。
+        var assistants = serialized.Where(static message => message.GetProperty("role").GetString() == "assistant").ToArray();
+        Assert.HasCount(2, assistants);
+        Assert.IsTrue(assistants.All(static message => message.TryGetProperty("reasoning_content", out _)));
+
+        // 只有最后一条带 tool_calls 的 assistant 写入真实思考内容，更早的写空字符串。
+        Assert.AreEqual(string.Empty, assistants[0].GetProperty("reasoning_content").GetString());
+        Assert.AreEqual("second-thought", assistants[1].GetProperty("reasoning_content").GetString());
+
+        // 思考内容不得混入正文。
+        Assert.AreEqual(string.Empty, assistants[0].GetProperty("content").GetString());
+        Assert.AreEqual(string.Empty, assistants[1].GetProperty("content").GetString());
+        var toolCall = assistants[1].GetProperty("tool_calls")[0];
+        Assert.AreEqual("call-2", toolCall.GetProperty("id").GetString());
+        // Chat Completions 要求 arguments 是 JSON 字符串，写成嵌套对象会被 DeepSeek 以 422 拒绝。
+        var function = toolCall.GetProperty("function");
+        Assert.AreEqual(JsonValueKind.String, function.GetProperty("arguments").ValueKind);
+        Assert.AreEqual("read_file", function.GetProperty("name").GetString());
+    }
 }

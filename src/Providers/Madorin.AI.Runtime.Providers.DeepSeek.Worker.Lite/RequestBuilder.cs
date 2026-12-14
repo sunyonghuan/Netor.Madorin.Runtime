@@ -132,7 +132,7 @@ internal static class RequestBuilder
             switch (role)
             {
                 case "assistant":
-                    WriteAssistantMessage(writer, content, index == lastAssistantToolCallIndex ? reasoning : null);
+                    WriteAssistantMessage(writer, content, index == lastAssistantToolCallIndex, reasoning);
                     break;
                 case "tool":
                     WriteToolMessage(writer, content, pendingAttachments);
@@ -168,13 +168,21 @@ internal static class RequestBuilder
         writer.WriteEndObject();
     }
 
-    private static void WriteAssistantMessage(Utf8JsonWriter writer, JsonElement content, string? reasoning)
+    /// <summary>
+    /// 写出 assistant 消息。DeepSeek 要求工具调用多轮中的每条 assistant 消息都带 reasoning_content，
+    /// 缺失会直接返回 400；只有最后一条带 tool_calls 的消息写入真实思考内容，其余写空字符串。
+    /// </summary>
+    private static void WriteAssistantMessage(
+        Utf8JsonWriter writer,
+        JsonElement content,
+        bool isReasoningTarget,
+        string? reasoning)
     {
         writer.WriteString("role", "assistant");
         if (content.ValueKind != JsonValueKind.Array)
         {
             writer.WriteString("content", string.Empty);
-            writer.WriteString("reasoning_content", string.Empty);
+            writer.WriteString("reasoning_content", isReasoningTarget ? reasoning ?? string.Empty : string.Empty);
             return;
         }
 
@@ -195,6 +203,9 @@ internal static class RequestBuilder
                 case "tool_call":
                     toolCalls.Add(block.Clone());
                     break;
+                case "reasoning":
+                    // 思考内容不进入正文，由方法末尾统一写入 reasoning_content。
+                    break;
             }
         }
 
@@ -212,7 +223,8 @@ internal static class RequestBuilder
                 writer.WritePropertyName("arguments");
                 if (call.TryGetProperty("arguments", out var arguments) && arguments.ValueKind == JsonValueKind.Object)
                 {
-                    arguments.WriteTo(writer);
+                    // Chat Completions 要求 arguments 是 JSON 字符串，不是嵌套对象。
+                    writer.WriteStringValue(arguments.GetRawText());
                 }
                 else
                 {
@@ -226,7 +238,7 @@ internal static class RequestBuilder
             writer.WriteEndArray();
         }
 
-        writer.WriteString("reasoning_content", reasoning ?? string.Empty);
+        writer.WriteString("reasoning_content", isReasoningTarget ? reasoning ?? string.Empty : string.Empty);
     }
 
     private static async Task WriteUserOrSystemContentAsync(
@@ -434,10 +446,12 @@ internal static class RequestBuilder
                     if (block.TryGetProperty("type", out var type) && type.GetString() == "reasoning"
                         && block.TryGetProperty("content", out var reasoning))
                     {
-                        return reasoning.GetString();
+                        var value = reasoning.GetString();
+                        return string.IsNullOrWhiteSpace(value) ? null : value;
                     }
                 }
 
+                // 只认最后一条 assistant 消息；它没有思考内容时不回溯更早的消息。
                 return null;
             }
         }
