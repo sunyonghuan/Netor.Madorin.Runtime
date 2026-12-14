@@ -497,6 +497,63 @@ function Invoke-DotNetPackWithRetry {
     & dotnet @packArgs
 }
 
+function Find-LlvmObjCopy {
+    $candidates = @()
+    if ($env:NUGET_PACKAGES) {
+        $candidates += Join-Path $env:NUGET_PACKAGES 'publishaotcross.tools'
+    }
+
+    $candidates += Join-Path $env:USERPROFILE '.nuget\packages\publishaotcross.tools'
+    foreach ($packageRoot in $candidates) {
+        if (-not (Test-Path -LiteralPath $packageRoot -PathType Container)) {
+            continue
+        }
+
+        $hostRid = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'win-arm64' } else { 'win-x64' }
+        $latest = Get-ChildItem -LiteralPath $packageRoot -Directory |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+        if ($null -eq $latest) {
+            continue
+        }
+
+        $tool = Join-Path $latest.FullName "build\llvm-objcopy\$hostRid\llvm-objcopy.exe"
+        if (Test-Path -LiteralPath $tool -PathType Leaf) {
+            return $tool
+        }
+    }
+
+    return $null
+}
+
+function Remove-MacOsSymbols {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Rid
+    )
+
+    if (-not $Rid.StartsWith('osx')) {
+        return
+    }
+
+    $objcopy = Find-LlvmObjCopy
+    if (-not $objcopy) {
+        Write-Host "llvm-objcopy was not found; macOS symbols were not stripped." -ForegroundColor Yellow
+        return
+    }
+
+    foreach ($file in Get-ChildItem -LiteralPath $script:BinDir -File | Where-Object { [string]::IsNullOrEmpty($_.Extension) }) {
+        $before = $file.Length
+        & $objcopy --strip-all $file.FullName
+        if ($LASTEXITCODE -ne 0) {
+            throw "llvm-objcopy failed to strip symbols from: $($file.FullName)"
+        }
+
+        $after = (Get-Item -LiteralPath $file.FullName).Length
+        Write-Host ("    {0}: {1:N2} MB -> {2:N2} MB" -f $file.Name, ($before / 1MB), ($after / 1MB)) -ForegroundColor DarkCyan
+    }
+}
+
 function Get-ProviderWorkerFileName {
     param(
         [Parameter(Mandatory = $true)]
@@ -834,6 +891,13 @@ foreach ($platformRid in $PublishConfig.Rids) {
         }
     } else {
         Write-Host "[4/7] Skipping provider workers (target: cli)." -ForegroundColor Yellow
+    }
+
+    # 从非 macOS 主机交叉编译时，ILCompiler 会调用 macOS 专有的 dsymutil/strip，
+    # PublishAotCross 因此默认关闭符号剥离。这里用包内自带的 llvm-objcopy 补上这一步。
+    if ($platformRid.StartsWith('osx')) {
+        Write-Host "[5/7] Stripping macOS symbols..." -ForegroundColor Green
+        Remove-MacOsSymbols -Rid $platformRid
     }
 
     Write-Host "[6/7] Cleaning extra files..." -ForegroundColor Green
