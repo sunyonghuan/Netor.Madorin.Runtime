@@ -41,7 +41,7 @@ return await ProviderWorkerHost.RunWithBlobResolverAsync(
 static IRuntimeProviderAdapter BuildAdapter(ProviderConnectionConfig config, IProviderBlobResolver blobResolver)
 {
     ArgumentNullException.ThrowIfNull(config);
-    return new DeepSeekProviderAdapter(
+    return new DeepSeekHttpProviderAdapter(
         string.IsNullOrWhiteSpace(config.BaseUrl)
             ? "https://api.deepseek.com/v1"
             : config.BaseUrl.Trim(),
