@@ -87,13 +87,4 @@ public sealed record RuntimeServerOptions
     /// </summary>
     public WorkspaceInstructionsState? WorkspaceInstructionsState { get; init; }
 
-    /// <summary>
-    /// Optional HTTP port for REST API endpoint. If null or 0, HTTP server is disabled.
-    /// </summary>
-    public int? HttpPort { get; init; }
-
-    /// <summary>
-    /// Optional HTTP host binding address. Defaults to "localhost" for security.
-    /// </summary>
-    public string HttpHost { get; init; } = "localhost";
 }

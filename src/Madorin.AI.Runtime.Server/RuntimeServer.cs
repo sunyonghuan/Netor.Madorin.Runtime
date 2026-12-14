@@ -22,8 +22,6 @@ using Madorin.AI.Runtime.Tools.Builtin;
 using Madorin.AI.Runtime.Transport.Abstractions;
 using Madorin.AI.Runtime.Transport.NamedPipes;
 using Microsoft.Data.Sqlite;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Madorin.AI.Runtime.Server;
 
@@ -74,7 +72,6 @@ public sealed class RuntimeServer : IAsyncDisposable
     private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource<object?> _fatalSignal =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly RuntimeHttpServer? _httpServer;
     private Exception? _fatalFailure;
     private int _startupToolRecoveryPending;
     private int _connectionId;
@@ -153,17 +150,6 @@ public sealed class RuntimeServer : IAsyncDisposable
         PipeName = $"{options.PipePrefix}.{InstanceId[..Math.Min(8, InstanceId.Length)]}";
         EventPipeName = $"{PipeName}.events";
 
-        if (options.HttpPort is > 0)
-        {
-            var loggerFactory = NullLoggerFactory.Instance;
-            _httpServer = new RuntimeHttpServer(
-                options.HttpHost,
-                options.HttpPort.Value,
-                PipeName,
-                InstanceId,
-                _handshakeSecret,
-                loggerFactory);
-        }
     }
 
     public string InstanceId { get; }
@@ -408,11 +394,6 @@ public sealed class RuntimeServer : IAsyncDisposable
                 _fatalSignal.Task
             };
 
-            if (_httpServer is not null)
-            {
-                await _httpServer.StartAsync(stoppingToken).ConfigureAwait(false);
-            }
-
             var pending = new HashSet<Task>(rootTasks);
             Exception? rootFailure = null;
             while (pending.Count > 0)
@@ -503,11 +484,6 @@ public sealed class RuntimeServer : IAsyncDisposable
         _sessions.Clear();
         await _workerSupervisor.DisposeAsync().ConfigureAwait(false);
         await _blobStore.DisposeAsync().ConfigureAwait(false);
-        if (_httpServer is not null)
-        {
-            await _httpServer.DisposeAsync().ConfigureAwait(false);
-        }
-
         await _instanceLock.DisposeAsync().ConfigureAwait(false);
         await _instanceNameLock.DisposeAsync().ConfigureAwait(false);
         _eventDispatchGate.Dispose();

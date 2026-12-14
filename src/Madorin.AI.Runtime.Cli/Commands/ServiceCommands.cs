@@ -52,10 +52,7 @@ internal static class ServiceCommands
                     "Override the IPC pipe prefix; defaults to madorin.ai.runtime."),
                 CommandOptions.Create<int?>(
                     "--max-runs",
-                    "Set the maximum concurrent Run count; defaults to 4."),
-                CommandOptions.Create<int?>(
-                    "--http-port",
-                    "Enable HTTP REST API on the specified port."));
+                    "Set the maximum concurrent Run count; defaults to 4."));
         command.SetAction(async parseResult =>
         {
             var workspace = parseResult.GetValue(workspaceOption);
@@ -126,7 +123,6 @@ internal static class ServiceCommands
                 MaxConcurrentRuns = parseResult.GetValue<int?>("--max-runs") ?? 4,
                 MinimumLogLevel = minimumLogLevel,
                 HandshakeSecret = handshakeSecret,
-                HttpPort = parseResult.GetValue<int?>("--http-port"),
                 ProviderResolver = null
             };
 

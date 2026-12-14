@@ -1,7 +1,9 @@
 using System.Security.Cryptography;
+using System.Runtime.CompilerServices;
 using Madorin.AI.Runtime.Client;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Entities;
+using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Server;
 
 namespace Madorin.AI.Runtime.EndToEnd.Tests;
@@ -141,7 +143,7 @@ public sealed class ConnectionRecoveryTests
                     PipePrefix = $"madorin.recovery.{Guid.NewGuid():N}",
                     HandshakeSecret = secret,
                     HeartbeatIntervalSeconds = 1,
-                    ProviderResolver = _ => new HttpRuntimeFixture.HttpTestProvider()
+                    ProviderResolver = _ => new RecoveryTestProvider()
                 });
             var shutdown = new CancellationTokenSource();
             var serverTask = server.RunAsync(shutdown.Token);
@@ -175,5 +177,26 @@ public sealed class ConnectionRecoveryTests
             {
             }
         }
+    }
+
+    private sealed class RecoveryTestProvider : IRuntimeProviderAdapter
+    {
+        public string ProviderId => "test-provider";
+
+        public ProviderCapabilities Capabilities { get; } = new(Streaming: true);
+
+        public IReadOnlyList<ProviderModel> Models { get; } = [new("test-model", "Test Model")];
+
+        public async IAsyncEnumerable<RuntimeProviderEvent> CompleteStreamingAsync(
+            RuntimeProviderRequest request,
+            [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.CompletedTask;
+            ct.ThrowIfCancellationRequested();
+            yield return new InvocationCompletedProviderEvent(request.InvocationId, "stop");
+        }
+
+        public Task ValidateCapabilitiesAsync(ContentBlock[] input, CancellationToken ct = default)
+            => Task.CompletedTask;
     }
 }
