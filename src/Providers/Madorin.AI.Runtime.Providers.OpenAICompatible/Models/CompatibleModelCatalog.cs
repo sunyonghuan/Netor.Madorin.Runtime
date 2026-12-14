@@ -11,23 +11,19 @@ public static class CompatibleModelCatalog
 {
     // ── Well-known compatible providers ──────────────────────────────────────
 
-    /// <summary>DeepSeek R1 — strong reasoning, OpenAI-compatible API.</summary>
-    public static readonly ProviderModel DeepSeekR1 = new(
-        "deepseek-reasoner",
-        "DeepSeek R1",
-        ContextWindow: 64_000,
-        MaxOutputTokens: 8_000,
+    /// <summary>DeepSeek 4.1 Pro — OpenAI-compatible API.</summary>
+    public static readonly ProviderModel DeepSeekV4Pro = new(
+        "deepseek-v4-pro",
+        "DeepSeek 4.1 Pro",
         Capabilities: new ProviderCapabilities(
-            Streaming: true, ToolCalling: false, Reasoning: true));
+            Streaming: true, ToolCalling: true, Reasoning: true, Usage: true));
 
-    /// <summary>DeepSeek V3 — fast, cost-efficient chat model.</summary>
-    public static readonly ProviderModel DeepSeekV3 = new(
-        "deepseek-chat",
-        "DeepSeek V3",
-        ContextWindow: 64_000,
-        MaxOutputTokens: 8_000,
+    /// <summary>DeepSeek Flash — fast, cost-efficient chat model.</summary>
+    public static readonly ProviderModel DeepSeekFlash = new(
+        "deepseek-flash",
+        "DeepSeek Flash",
         Capabilities: new ProviderCapabilities(
-            Streaming: true, ToolCalling: true, Reasoning: false));
+            Streaming: true, ToolCalling: true, Reasoning: true, Usage: true));
 
     /// <summary>Qwen-Max — Alibaba Cloud flagship model.</summary>
     public static readonly ProviderModel QwenMax = new(
@@ -74,7 +70,7 @@ public static class CompatibleModelCatalog
     /// <summary>Well-known compatible models as a discoverable list.</summary>
     public static readonly IReadOnlyList<ProviderModel> WellKnown =
     [
-        DeepSeekR1, DeepSeekV3,
+        DeepSeekV4Pro, DeepSeekFlash,
         QwenMax, Glm4,
         OllamaLocal,
     ];

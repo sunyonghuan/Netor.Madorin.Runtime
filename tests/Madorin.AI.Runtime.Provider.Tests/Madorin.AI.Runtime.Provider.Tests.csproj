@@ -31,7 +31,7 @@
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.OpenAICompatible.Worker\Madorin.AI.Runtime.Providers.OpenAICompatible.Worker.csproj" />
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.OpenAI.Worker\Madorin.AI.Runtime.Providers.OpenAI.Worker.csproj" />
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.Anthropic.Worker\Madorin.AI.Runtime.Providers.Anthropic.Worker.csproj" />
-    <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.DeepSeek.Worker\Madorin.AI.Runtime.Providers.DeepSeek.Worker.csproj" />
+    <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite\Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite.csproj" />
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.Kimi.Worker\Madorin.AI.Runtime.Providers.Kimi.Worker.csproj" />
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.Aliyun.Worker\Madorin.AI.Runtime.Providers.Aliyun.Worker.csproj" />
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.AzureOpenAI.Worker\Madorin.AI.Runtime.Providers.AzureOpenAI.Worker.csproj" />
@@ -61,7 +61,7 @@
       <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.OpenAICompatible.Worker\bin\$(Configuration)\$(TargetFramework)\" />
       <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.OpenAI.Worker\bin\$(Configuration)\$(TargetFramework)\" />
       <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.Anthropic.Worker\bin\$(Configuration)\$(TargetFramework)\" />
-      <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.DeepSeek.Worker\bin\$(Configuration)\$(TargetFramework)\" />
+      <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite\bin\$(Configuration)\$(TargetFramework)\" />
       <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.Kimi.Worker\bin\$(Configuration)\$(TargetFramework)\" />
       <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.Aliyun.Worker\bin\$(Configuration)\$(TargetFramework)\" />
       <_ProviderWorkerOut Include="$(MSBuildThisFileDirectory)..\..\src\Providers\Madorin.AI.Runtime.Providers.AzureOpenAI.Worker\bin\$(Configuration)\$(TargetFramework)\" />

@@ -69,6 +69,7 @@ internal static class FrameReader
         string? baseUrl = null;
         string? modelId = null;
         var useNonStreamingResponse = false;
+        List<(string ToolId, string? DisplayName)>? tools = null;
         var requestStart = -1;
         var requestLength = 0;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
@@ -110,6 +111,10 @@ internal static class FrameReader
                         reader.Read();
                         useNonStreamingResponse = reader.TokenType == JsonTokenType.True;
                     }
+                    else if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("tools"))
+                    {
+                        tools = ReadTools(ref reader);
+                    }
                     else
                     {
                         reader.Skip();
@@ -137,7 +142,56 @@ internal static class FrameReader
             BaseUrl: baseUrl ?? string.Empty,
             RequestJson: Encoding.UTF8.GetString(frame.Slice(requestStart, requestLength)),
             Frame: frame.ToArray(),
-            UseNonStreamingResponse: useNonStreamingResponse);
+            UseNonStreamingResponse: useNonStreamingResponse)
+        {
+            Tools = tools ?? []
+        };
+    }
+
+    private static List<(string ToolId, string? DisplayName)> ReadTools(ref Utf8JsonReader reader)
+    {
+        var tools = new List<(string ToolId, string? DisplayName)>();
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartArray)
+        {
+            return tools;
+        }
+
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+        {
+            if (reader.TokenType != JsonTokenType.StartObject)
+            {
+                continue;
+            }
+
+            string toolId = string.Empty;
+            string? displayName = null;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
+                if (reader.ValueTextEquals("toolId"))
+                {
+                    reader.Read();
+                    toolId = reader.GetString() ?? string.Empty;
+                }
+                else if (reader.ValueTextEquals("displayName"))
+                {
+                    reader.Read();
+                    displayName = reader.GetString();
+                }
+                else
+                {
+                    reader.Skip();
+                }
+            }
+
+            tools.Add((toolId, displayName));
+        }
+
+        return tools;
     }
 
     private static (string? ApiKey, string? BaseUrl) ReadConnection(ref Utf8JsonReader reader)

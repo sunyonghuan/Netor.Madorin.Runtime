@@ -39,16 +39,16 @@ public sealed class ProviderModelMetadataTests(TestContext testContext)
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
-    public async Task LegacyIdOnlyWorker_ResolvesKnownLimitsFromLocalHandshake()
+    public async Task WorkerWithoutCatalog_LeavesLimitsUnknown()
     {
         await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
         var adapter = supervisor.CreateAdapter("DeepSeek", new ProviderConnectionConfig(
-            "p", "DeepSeek", "https://not-used.invalid", "not-used", Models: ["deepseek-chat", "custom"]));
+            "p", "DeepSeek", "https://not-used.invalid", "not-used", Models: ["deepseek-v4-pro", "custom"]));
 
         var models = await ((IRuntimeProviderModelCatalogSource)adapter).FetchModelsAsync(testContext.CancellationToken);
 
-        Assert.AreEqual(64000, models.Single(m => m.Id == "deepseek-chat").ContextWindow);
-        Assert.AreEqual(8000, models.Single(m => m.Id == "deepseek-chat").MaxOutputTokens);
+        Assert.IsNull(models.Single(m => m.Id == "deepseek-v4-pro").ContextWindow);
+        Assert.IsNull(models.Single(m => m.Id == "deepseek-v4-pro").MaxOutputTokens);
         Assert.IsNull(models.Single(m => m.Id == "custom").ContextWindow);
     }
 

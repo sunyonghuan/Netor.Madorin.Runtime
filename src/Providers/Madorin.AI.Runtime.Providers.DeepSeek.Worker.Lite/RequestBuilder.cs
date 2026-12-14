@@ -392,11 +392,16 @@ internal static class RequestBuilder
         writer.WriteStartArray("tools");
         foreach (var tool in tools.EnumerateArray())
         {
+            var toolId = tool.TryGetProperty("toolId", out var idElement) ? idElement.GetString() ?? string.Empty : string.Empty;
+            var displayName = tool.TryGetProperty("displayName", out var nameElement) ? nameElement.GetString() : null;
             writer.WriteStartObject();
             writer.WriteString("type", "function");
             writer.WriteStartObject("function");
-            writer.WriteString("name", tool.GetProperty("displayName").GetString());
-            writer.WriteString("description", tool.GetProperty("description").GetString());
+            // 模型只接受 [a-zA-Z0-9_-]，带空格的 DisplayName 必须规范化，否则整个请求被拒绝。
+            writer.WriteString("name", ToolNamePolicy.GetName(toolId, displayName));
+            writer.WriteString("description", tool.TryGetProperty("description", out var description)
+                ? description.GetString() ?? string.Empty
+                : string.Empty);
             writer.WritePropertyName("parameters");
             using (var schema = JsonDocument.Parse(tool.GetProperty("inputSchemaJson").GetString()!))
             {

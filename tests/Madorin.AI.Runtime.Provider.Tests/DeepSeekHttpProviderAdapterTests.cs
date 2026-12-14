@@ -92,7 +92,7 @@ public sealed class DeepSeekHttpProviderAdapterTests
         Assert.AreEqual("Bearer test-key", captured.Headers["Authorization"]);
         using var document = JsonDocument.Parse(captured.Body);
         var root = document.RootElement;
-        Assert.AreEqual("deepseek-chat", root.GetProperty("model").GetString());
+        Assert.AreEqual("deepseek-v4-pro", root.GetProperty("model").GetString());
         Assert.IsTrue(root.GetProperty("stream").GetBoolean());
         Assert.IsTrue(root.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
         var tool = root.GetProperty("tools")[0];
@@ -194,7 +194,7 @@ public sealed class DeepSeekHttpProviderAdapterTests
             "inv-http",
             "agent-http",
             "deepseek",
-            "deepseek-chat",
+            "deepseek-v4-pro",
             messages,
             Tools: tools,
             Temperature: 0.5f,

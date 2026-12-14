@@ -3,7 +3,7 @@
   <!-- 不引用任何项目：Worker 只是宿主与模型之间的适配层，所需契约在项目内按需定义。 -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <AssemblyName>madorin-provider-deepseek-lite</AssemblyName>
+    <AssemblyName>madorin-provider-deepseek</AssemblyName>
     <RootNamespace>Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite</RootNamespace>
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>14.0</LangVersion>

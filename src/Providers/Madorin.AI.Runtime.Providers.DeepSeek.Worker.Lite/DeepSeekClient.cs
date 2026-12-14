@@ -191,6 +191,7 @@ internal sealed class DeepSeekClient : IDisposable
                 context.InvocationId,
                 context.Generation,
                 call.CallId,
+                ToolNamePolicy.ResolveToolId(context.Tools, call.Name),
                 call.Name,
                 call.Arguments.Length == 0 ? "{}" : call.Arguments.ToString());
         }
@@ -290,7 +291,13 @@ internal sealed class DeepSeekClient : IDisposable
                             var arguments = function.TryGetProperty("arguments", out var functionArguments)
                                 ? functionArguments.GetString() ?? "{}"
                                 : "{}";
-                            yield return EventWriter.ToolCallComplete(context.InvocationId, context.Generation, callId, name, arguments);
+                            yield return EventWriter.ToolCallComplete(
+                                context.InvocationId,
+                                context.Generation,
+                                callId,
+                                ToolNamePolicy.ResolveToolId(context.Tools, name),
+                                name,
+                                arguments);
                         }
                     }
                 }

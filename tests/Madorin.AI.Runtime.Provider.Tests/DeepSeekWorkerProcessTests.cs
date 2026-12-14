@@ -34,7 +34,7 @@ public sealed class DeepSeekWorkerProcessTests
                                "inv-process",
                                "agent-process",
                                "deepseek",
-                               "deepseek-chat",
+                               "deepseek-v4-pro",
                                [new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("hello")])],
                                CancellationToken: TestContext.CancellationToken),
                            TestContext.CancellationToken))
@@ -73,7 +73,7 @@ public sealed class DeepSeekWorkerProcessTests
                                "inv-nostream",
                                "agent-process",
                                "deepseek",
-                               "deepseek-chat",
+                               "deepseek-v4-pro",
                                [new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("hello")])],
                                CancellationToken: TestContext.CancellationToken)
                            with { UseNonStreamingResponse = true },
@@ -110,7 +110,7 @@ public sealed class DeepSeekWorkerProcessTests
                                "inv-control",
                                "agent-process",
                                "deepseek",
-                               "deepseek-chat",
+                               "deepseek-v4-pro",
                                [new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("hello")])],
                                RequestControl: new ExpertRequestControl
                                {
@@ -127,6 +127,60 @@ public sealed class DeepSeekWorkerProcessTests
         Assert.AreEqual(0.25, body.RootElement.GetProperty("temperature").GetDouble());
         Assert.AreEqual(0.9, body.RootElement.GetProperty("top_p").GetDouble());
         Assert.AreEqual("END", body.RootElement.GetProperty("stop")[0].GetString());
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Supervisor_SanitizesSpacedToolNamesAndRestoresToolId()
+    {
+        const string toolCall =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-space\",\"type\":\"function\",\"function\":{\"name\":\"Cancel_agent_job\",\"arguments\":\"{\\\"city\\\":\\\"Shanghai\\\"}\"}}]}}]}\n\n" +
+            "data: [DONE]\n\n";
+        await using var server = await FakeProviderServer.StartAsync(
+            _ => FakeProviderResponse.EventStream(new FakeProviderChunk(toolCall)),
+            TestContext.CancellationToken);
+        await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
+        var adapter = supervisor.CreateAdapter(
+            "DeepSeek",
+            new ProviderConnectionConfig(
+                ProviderId: "deepseek",
+                Protocol: "DeepSeek",
+                BaseUrl: server.BaseAddress.AbsoluteUri.TrimEnd('/'),
+                ApiKey: "test-key"));
+
+        var events = new List<RuntimeProviderEvent>();
+        await foreach (var providerEvent in adapter.CompleteStreamingAsync(
+                           new RuntimeProviderRequest(
+                               "inv-tool-space",
+                               "agent-process",
+                               "deepseek",
+                               "deepseek-v4-pro",
+                               [new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("cancel")])],
+                               Tools:
+                               [
+                                   new ToolDescriptor(
+                                       "tool-space",
+                                       "builtin",
+                                       "Cancel agent job",
+                                       "Cancel an agent job",
+                                       """{"type":"object"}""")
+                               ],
+                               CancellationToken: TestContext.CancellationToken),
+                           TestContext.CancellationToken))
+        {
+            events.Add(providerEvent);
+        }
+
+        Assert.IsFalse(events.OfType<InvocationFailedProviderEvent>().Any(), Describe(events));
+        using var body = JsonDocument.Parse(Assert.ContainsSingle(server.Requests).Body);
+        var function = body.RootElement.GetProperty("tools")[0].GetProperty("function");
+        Assert.AreEqual("Cancel_agent_job", function.GetProperty("name").GetString());
+
+        var completed = Assert.ContainsSingle(events.OfType<ToolCallCompleteProviderEvent>());
+        Assert.AreEqual("call-space", completed.CallId);
+        Assert.AreEqual("tool-space", completed.ToolId);
+        Assert.AreEqual("Cancel_agent_job", completed.Name);
+        Assert.AreEqual("""{"city":"Shanghai"}""", completed.ArgumentsJson);
     }
 
     /// <summary>
@@ -179,7 +233,7 @@ public sealed class DeepSeekWorkerProcessTests
                                "inv-reasoning",
                                "agent-process",
                                "deepseek",
-                               "deepseek-chat",
+                               "deepseek-v4-pro",
                                messages,
                                Tools:
                                [

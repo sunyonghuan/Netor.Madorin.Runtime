@@ -8,35 +8,32 @@ namespace Madorin.AI.Runtime.Providers.DeepSeek.Models;
 /// </summary>
 public static class DeepSeekModelCatalog
 {
-    // ── DeepSeek-R 系列（推理模型）────────────────────────────────────────────
-    public static readonly ProviderModel DeepSeekR1 = new(
-        "deepseek-reasoner",
-        "DeepSeek-R1",
-        ContextWindow: 64_000,
-        MaxOutputTokens: 8_000,
-        Capabilities: new ProviderCapabilities(
-            Streaming: true,
-            ToolCalling: false,
-            Reasoning: true));
-
-    // ── DeepSeek-V 系列（对话模型）────────────────────────────────────────────
-    public static readonly ProviderModel DeepSeekV3 = new(
-        "deepseek-chat",
-        "DeepSeek-V3",
-        ContextWindow: 64_000,
-        MaxOutputTokens: 8_000,
+    // ── DeepSeek 4.1 系列（当前官方公开模型）────────────────────────────────
+    public static readonly ProviderModel DeepSeekV4Pro = new(
+        "deepseek-v4-pro",
+        "DeepSeek 4.1 Pro",
         Capabilities: new ProviderCapabilities(
             Streaming: true,
             ToolCalling: true,
-            Reasoning: false));
+            Reasoning: true,
+            Usage: true));
+
+    public static readonly ProviderModel DeepSeekFlash = new(
+        "deepseek-flash",
+        "DeepSeek Flash",
+        Capabilities: new ProviderCapabilities(
+            Streaming: true,
+            ToolCalling: true,
+            Reasoning: true,
+            Usage: true));
 
     /// <summary>所有可用模型，按能力档位降序排列。</summary>
     public static readonly IReadOnlyList<ProviderModel> All =
     [
-        DeepSeekR1,
-        DeepSeekV3,
+        DeepSeekV4Pro,
+        DeepSeekFlash,
     ];
 
-    /// <summary>缺省模型（性价比最高的对话模型）。</summary>
-    public static readonly ProviderModel Default = DeepSeekV3;
+    /// <summary>缺省模型。</summary>
+    public static readonly ProviderModel Default = DeepSeekV4Pro;
 }

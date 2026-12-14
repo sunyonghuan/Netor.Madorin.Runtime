@@ -30,7 +30,11 @@ internal sealed record InvokeContext(
     string BaseUrl,
     string RequestJson,
     byte[] Frame,
-    bool UseNonStreamingResponse);
+    bool UseNonStreamingResponse)
+{
+    /// <summary>工具 ID 与展示名的映射，用于把模型返回的函数名还原为 Runtime 工具 ID。</summary>
+    public IReadOnlyList<(string ToolId, string? DisplayName)> Tools { get; init; } = [];
+}
 
 /// <summary>长度前缀（大端 uint32）JSON 帧的读写，帧体在分块缓冲区之间复用。</summary>
 internal static class FrameCodec

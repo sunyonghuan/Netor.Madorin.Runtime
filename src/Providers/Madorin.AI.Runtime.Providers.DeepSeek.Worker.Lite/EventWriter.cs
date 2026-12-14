@@ -30,15 +30,21 @@ internal static class EventWriter
             writer.WriteString("argumentsDelta", state.ArgumentsDelta);
         }, (CallId: callId, Name: name, ArgumentsDelta: argumentsDelta));
 
-    public static byte[] ToolCallComplete(string invocationId, string? generation, string callId, string name, string argumentsJson) =>
+    public static byte[] ToolCallComplete(
+        string invocationId,
+        string? generation,
+        string callId,
+        string toolId,
+        string name,
+        string argumentsJson) =>
         Write(invocationId, generation, static (writer, state) =>
         {
             writer.WriteString("type", "tool_call_complete");
             writer.WriteString("callId", state.CallId);
-            writer.WriteString("toolId", state.Name);
+            writer.WriteString("toolId", state.ToolId);
             writer.WriteString("name", state.Name);
             writer.WriteString("argumentsJson", state.ArgumentsJson);
-        }, (CallId: callId, Name: name, ArgumentsJson: argumentsJson));
+        }, (CallId: callId, ToolId: toolId, Name: name, ArgumentsJson: argumentsJson));
 
     public static byte[] Usage(string invocationId, string? generation, int? inputTokens, int? outputTokens) =>
         Write(invocationId, generation, static (writer, state) =>
