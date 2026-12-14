@@ -73,7 +73,7 @@ internal static class Program
                     await WriteAsync(stdout, Pong(body.Span), CancellationToken.None).ConfigureAwait(false);
                     break;
                 case FrameTypes.Invoke:
-                    await InvokeAsync(client, stdout, body, cancellation.Token).ConfigureAwait(false);
+                    await InvokeAsync(client, stdin, stdout, body, cancellation.Token).ConfigureAwait(false);
                     break;
                 case FrameTypes.Shutdown:
                     return 0;
@@ -88,6 +88,7 @@ internal static class Program
 
     private static async Task InvokeAsync(
         DeepSeekClient client,
+        Stream stdin,
         Stream stdout,
         ReadOnlyMemory<byte> frame,
         CancellationToken ct)
@@ -103,9 +104,18 @@ internal static class Program
                 return;
             }
 
-            requestBody = RequestBuilder.Build(context.ModelId, context.RequestJson);
+            requestBody = await RequestBuilder.BuildAsync(
+                    context.ModelId,
+                    context.RequestJson,
+                    new BlobReader(stdin, stdout, context),
+                    ct)
+                .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or IOException or NotSupportedException)
         {
             await WriteAsync(stdout, EventWriter.Failed("unknown", null, 400, "Malformed invoke frame."), ct).ConfigureAwait(false);
             return;
@@ -113,7 +123,10 @@ internal static class Program
 
         try
         {
-            await foreach (var output in client.StreamAsync(context!, requestBody, ct).ConfigureAwait(false))
+            var outputs = context.UseNonStreamingResponse
+                ? client.InvokeNonStreamingAsync(context, requestBody, ct)
+                : client.StreamAsync(context, requestBody, ct);
+            await foreach (var output in outputs.ConfigureAwait(false))
             {
                 await WriteAsync(stdout, output, ct).ConfigureAwait(false);
             }

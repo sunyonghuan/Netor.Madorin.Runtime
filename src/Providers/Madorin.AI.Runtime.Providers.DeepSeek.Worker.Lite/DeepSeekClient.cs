@@ -198,6 +198,134 @@ internal sealed class DeepSeekClient : IDisposable
         yield return EventWriter.Completed(context.InvocationId, context.Generation, finishReason);
     }
 
+    /// <summary>非流式：一次 HTTP 请求取回完整响应，再展开为与流式相同顺序的事件。</summary>
+    public async IAsyncEnumerable<ReadOnlyMemory<byte>> InvokeNonStreamingAsync(
+        InvokeContext context,
+        string streamingRequestBody,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var body = ConvertToNonStreaming(streamingRequestBody);
+        using var request = new HttpRequestMessage(HttpMethod.Post, context.BaseUrl.TrimEnd('/') + "/chat/completions")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", context.ApiKey);
+
+        string? sendFailure = null;
+        HttpResponseMessage? response = null;
+        try
+        {
+            response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+        {
+            sendFailure = ex.Message;
+        }
+
+        if (response is null)
+        {
+            yield return EventWriter.Failed(context.InvocationId, context.Generation, 0, sendFailure);
+            yield break;
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                yield return EventWriter.Failed(
+                    context.InvocationId, context.Generation, (int)response.StatusCode, response.ReasonPhrase);
+                yield break;
+            }
+
+            var content = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var document = JsonDocument.Parse(content);
+            var root = document.RootElement;
+            if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            {
+                yield return EventWriter.Usage(
+                    context.InvocationId,
+                    context.Generation,
+                    usage.TryGetProperty("prompt_tokens", out var inputTokens) && inputTokens.ValueKind == JsonValueKind.Number
+                        ? inputTokens.GetInt32()
+                        : null,
+                    usage.TryGetProperty("completion_tokens", out var outputTokens) && outputTokens.ValueKind == JsonValueKind.Number
+                        ? outputTokens.GetInt32()
+                        : null);
+            }
+
+            var finishReason = "stop";
+            if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var choice in choices.EnumerateArray())
+                {
+                    if (choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String)
+                    {
+                        finishReason = reason.GetString() ?? finishReason;
+                    }
+
+                    if (!choice.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    if (message.TryGetProperty("reasoning_content", out var reasoning) && reasoning.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrEmpty(reasoning.GetString()))
+                    {
+                        yield return EventWriter.Reasoning(context.InvocationId, context.Generation, reasoning.GetString()!);
+                    }
+
+                    if (message.TryGetProperty("content", out var text) && text.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrEmpty(text.GetString()))
+                    {
+                        yield return EventWriter.Text(context.InvocationId, context.Generation, text.GetString()!);
+                    }
+
+                    if (message.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var call in calls.EnumerateArray())
+                        {
+                            var callId = call.TryGetProperty("id", out var id) ? id.GetString() ?? string.Empty : string.Empty;
+                            var function = call.GetProperty("function");
+                            var name = function.TryGetProperty("name", out var functionName) ? functionName.GetString() ?? string.Empty : string.Empty;
+                            var arguments = function.TryGetProperty("arguments", out var functionArguments)
+                                ? functionArguments.GetString() ?? "{}"
+                                : "{}";
+                            yield return EventWriter.ToolCallComplete(context.InvocationId, context.Generation, callId, name, arguments);
+                        }
+                    }
+                }
+            }
+
+            yield return EventWriter.Completed(context.InvocationId, context.Generation, finishReason);
+        }
+    }
+
+    /// <summary>把流式请求体改成非流式：去掉 stream 与 stream_options，补上 stream=false。</summary>
+    private static string ConvertToNonStreaming(string streamingBody)
+    {
+        using var document = JsonDocument.Parse(streamingBody);
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (property.NameEquals("stream") || property.NameEquals("stream_options"))
+                {
+                    continue;
+                }
+
+                property.WriteTo(writer);
+            }
+
+            writer.WriteBoolean("stream", false);
+            writer.WriteEndObject();
+            writer.Flush();
+        }
+
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
     public void Dispose() => _httpClient.Dispose();
 
     private sealed class ToolCallAccumulator

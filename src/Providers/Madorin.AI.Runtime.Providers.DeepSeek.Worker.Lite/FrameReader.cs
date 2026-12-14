@@ -68,6 +68,7 @@ internal static class FrameReader
         string? apiKey = null;
         string? baseUrl = null;
         string? modelId = null;
+        var useNonStreamingResponse = false;
         var requestStart = -1;
         var requestLength = 0;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
@@ -104,6 +105,11 @@ internal static class FrameReader
                         reader.Read();
                         modelId = reader.GetString();
                     }
+                    else if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("useNonStreamingResponse"))
+                    {
+                        reader.Read();
+                        useNonStreamingResponse = reader.TokenType == JsonTokenType.True;
+                    }
                     else
                     {
                         reader.Skip();
@@ -129,7 +135,9 @@ internal static class FrameReader
             ModelId: modelId,
             ApiKey: apiKey,
             BaseUrl: baseUrl ?? string.Empty,
-            RequestJson: Encoding.UTF8.GetString(frame.Slice(requestStart, requestLength)));
+            RequestJson: Encoding.UTF8.GetString(frame.Slice(requestStart, requestLength)),
+            Frame: frame.ToArray(),
+            UseNonStreamingResponse: useNonStreamingResponse);
     }
 
     private static (string? ApiKey, string? BaseUrl) ReadConnection(ref Utf8JsonReader reader)
@@ -161,5 +169,87 @@ internal static class FrameReader
         }
 
         return (apiKey, baseUrl);
+    }
+
+    /// <summary>读取 blob.chunk 帧：返回字节片段，失败时返回 error 文本。</summary>
+    public static (byte[]? Data, bool EndOfBlob, string? Error) ReadBlobChunk(ReadOnlySpan<byte> frame)
+    {
+        var reader = new Utf8JsonReader(frame);
+        if (!reader.Read())
+        {
+            return (null, false, "Malformed blob chunk.");
+        }
+
+        byte[]? data = null;
+        var endOfBlob = false;
+        string? error = null;
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
+            if (reader.ValueTextEquals("data"))
+            {
+                reader.Read();
+                if (reader.ValueSpan.Length > 0)
+                {
+                    data = reader.GetBytesFromBase64();
+                }
+                else
+                {
+                    data = [];
+                }
+            }
+            else if (reader.ValueTextEquals("endOfBlob"))
+            {
+                reader.Read();
+                endOfBlob = reader.GetBoolean();
+            }
+            else if (reader.ValueTextEquals("error"))
+            {
+                reader.Read();
+                error = reader.TokenType == JsonTokenType.String ? reader.GetString() : null;
+            }
+            else
+            {
+                reader.Skip();
+            }
+        }
+
+        return (data, endOfBlob, error);
+    }
+
+    /// <summary>构造 blob.read 请求帧；count 必须与宿主的分片规则一致。</summary>
+    public static byte[] BuildBlobRead(
+        string invocationId,
+        string? generation,
+        string transferId,
+        ReadOnlySpan<byte> blobJson,
+        long offset,
+        int count)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", "blob.read");
+            writer.WriteString("invocationId", invocationId);
+            if (generation is not null)
+            {
+                writer.WriteString("generation", generation);
+            }
+
+            writer.WriteString("transferId", transferId);
+            writer.WritePropertyName("blob");
+            writer.WriteRawValue(blobJson, skipInputValidation: true);
+            writer.WriteNumber("offset", offset);
+            writer.WriteNumber("count", count);
+            writer.WriteEndObject();
+            writer.Flush();
+        }
+
+        return stream.ToArray();
     }
 }

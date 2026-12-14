@@ -15,6 +15,7 @@ internal static class FrameTypes
     public const string Shutdown = "shutdown";
     public const string BlobRead = "blob.read";
     public const string BlobWrite = "blob.write";
+    public const string BlobChunk = "blob.chunk";
 }
 
 /// <summary>
@@ -27,7 +28,9 @@ internal sealed record InvokeContext(
     string ModelId,
     string? ApiKey,
     string BaseUrl,
-    string RequestJson);
+    string RequestJson,
+    byte[] Frame,
+    bool UseNonStreamingResponse);
 
 /// <summary>长度前缀（大端 uint32）JSON 帧的读写，帧体在分块缓冲区之间复用。</summary>
 internal static class FrameCodec
@@ -69,6 +72,28 @@ internal static class FrameCodec
         await stream.WriteAsync(header, ct).ConfigureAwait(false);
         await stream.WriteAsync(body, ct).ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>阻塞读取下一帧，直到读到指定类型或流结束；其他类型（如 cancel）被消费并忽略。</summary>
+    public static async Task<(byte[] Buffer, int Length)?> ReadOfTypeAsync(
+        Stream stream,
+        string frameType,
+        CancellationToken ct)
+    {
+        while (true)
+        {
+            var frame = await ReadAsync(stream, ct).ConfigureAwait(false);
+            if (frame is null)
+            {
+                return null;
+            }
+
+            var type = FrameReader.ReadType(frame.Value.Buffer.AsSpan(0, frame.Value.Length));
+            if (string.Equals(type, frameType, StringComparison.Ordinal))
+            {
+                return frame;
+            }
+        }
     }
 
     private static async Task<int> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)

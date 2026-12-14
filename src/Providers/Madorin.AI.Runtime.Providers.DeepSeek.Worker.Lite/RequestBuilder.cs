@@ -9,7 +9,11 @@ namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
 /// </summary>
 internal static class RequestBuilder
 {
-    public static string Build(string modelId, string requestJson)
+    public static async Task<string> BuildAsync(
+        string modelId,
+        string requestJson,
+        BlobReader? blobReader,
+        CancellationToken ct)
     {
         using var document = JsonDocument.Parse(requestJson);
         var root = document.RootElement;
@@ -21,20 +25,10 @@ internal static class RequestBuilder
         {
             writer.WriteStartObject();
             writer.WriteString("model", modelId);
-            WriteMessages(writer, root, lastAssistantToolCallIndex, reasoning);
+            await WriteMessagesAsync(writer, root, lastAssistantToolCallIndex, reasoning, blobReader, ct)
+                .ConfigureAwait(false);
 
-            if (root.TryGetProperty("temperature", out var temperature) && temperature.ValueKind == JsonValueKind.Number)
-            {
-                writer.WritePropertyName("temperature");
-                temperature.WriteTo(writer);
-            }
-
-            if (root.TryGetProperty("maxTokens", out var maxTokens) && maxTokens.ValueKind == JsonValueKind.Number)
-            {
-                writer.WritePropertyName("max_tokens");
-                maxTokens.WriteTo(writer);
-            }
-
+            WriteRequestControl(writer, root);
             WriteTools(writer, root);
             WriteStructuredOutput(writer, root);
             writer.WriteBoolean("stream", true);
@@ -42,17 +36,71 @@ internal static class RequestBuilder
             writer.WriteBoolean("include_usage", true);
             writer.WriteEndObject();
             writer.WriteEndObject();
-            writer.Flush();
+            await writer.FlushAsync(ct).ConfigureAwait(false);
         }
 
         return Encoding.UTF8.GetString(stream.ToArray());
     }
 
-    private static void WriteMessages(
+    /// <summary>requestControl 优先于顶层同名参数；与宿主 ApplyRequestControl 的映射一致。</summary>
+    private static void WriteRequestControl(Utf8JsonWriter writer, JsonElement root)
+    {
+        var hasControl = root.TryGetProperty("requestControl", out var control)
+            && control.ValueKind == JsonValueKind.Object;
+        if (TryPick(hasControl ? control : default, root, "temperature", out var temperature)
+            && temperature.ValueKind == JsonValueKind.Number)
+        {
+            writer.WritePropertyName("temperature");
+            temperature.WriteTo(writer);
+        }
+
+        if (TryPick(hasControl ? control : default, root, "maxTokens", out var maxTokens)
+            && maxTokens.ValueKind == JsonValueKind.Number)
+        {
+            writer.WritePropertyName("max_tokens");
+            maxTokens.WriteTo(writer);
+        }
+
+        if (!hasControl)
+        {
+            return;
+        }
+
+        foreach (var (source, target) in new[]
+                 {
+                     ("topP", "top_p"),
+                     ("frequencyPenalty", "frequency_penalty"),
+                     ("presencePenalty", "presence_penalty"),
+                     ("seed", "seed")
+                 })
+        {
+            if (control.TryGetProperty(source, out var value) && value.ValueKind == JsonValueKind.Number)
+            {
+                writer.WritePropertyName(target);
+                value.WriteTo(writer);
+            }
+        }
+
+        if (control.TryGetProperty("stopSequences", out var stops)
+            && stops.ValueKind == JsonValueKind.Array
+            && stops.GetArrayLength() > 0)
+        {
+            writer.WritePropertyName("stop");
+            stops.WriteTo(writer);
+        }
+    }
+
+    private static bool TryPick(JsonElement control, JsonElement root, string name, out JsonElement value) =>
+        control.ValueKind == JsonValueKind.Object && control.TryGetProperty(name, out value)
+        || root.TryGetProperty(name, out value);
+
+    private static async Task WriteMessagesAsync(
         Utf8JsonWriter writer,
         JsonElement root,
         int lastAssistantToolCallIndex,
-        string? reasoning)
+        string? reasoning,
+        BlobReader? blobReader,
+        CancellationToken ct)
     {
         writer.WriteStartArray("messages");
         if (!root.TryGetProperty("messages", out var messages) || messages.ValueKind != JsonValueKind.Array)
@@ -62,6 +110,7 @@ internal static class RequestBuilder
         }
 
         var index = 0;
+        var pendingAttachments = new List<JsonElement>();
         foreach (var message in messages.EnumerateArray())
         {
             var role = message.TryGetProperty("role", out var roleElement)
@@ -72,6 +121,13 @@ internal static class RequestBuilder
                 ? contentElement
                 : default;
 
+            // 工具附件不能塞进 tool 消息；整组 tool 消息结束后以一条 user 消息承载。
+            if (role != "tool" && pendingAttachments.Count > 0)
+            {
+                await WriteAttachmentMessageAsync(writer, pendingAttachments, blobReader, ct).ConfigureAwait(false);
+                pendingAttachments.Clear();
+            }
+
             writer.WriteStartObject();
             switch (role)
             {
@@ -79,11 +135,11 @@ internal static class RequestBuilder
                     WriteAssistantMessage(writer, content, index == lastAssistantToolCallIndex ? reasoning : null);
                     break;
                 case "tool":
-                    WriteToolMessage(writer, content);
+                    WriteToolMessage(writer, content, pendingAttachments);
                     break;
                 default:
                     writer.WriteString("role", role ?? "user");
-                    WriteUserOrSystemContent(writer, content);
+                    await WriteUserOrSystemContentAsync(writer, content, blobReader, ct).ConfigureAwait(false);
                     break;
             }
 
@@ -91,7 +147,25 @@ internal static class RequestBuilder
             index++;
         }
 
+        if (pendingAttachments.Count > 0)
+        {
+            await WriteAttachmentMessageAsync(writer, pendingAttachments, blobReader, ct).ConfigureAwait(false);
+        }
+
         writer.WriteEndArray();
+    }
+
+    /// <summary>工具结果里的附件汇总为一条 user 消息，与原 ProjectForChatCompletions 行为一致。</summary>
+    private static async Task WriteAttachmentMessageAsync(
+        Utf8JsonWriter writer,
+        List<JsonElement> attachments,
+        BlobReader? blobReader,
+        CancellationToken ct)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("role", "user");
+        await WriteMultipartContentAsync(writer, attachments, blobReader, ct).ConfigureAwait(false);
+        writer.WriteEndObject();
     }
 
     private static void WriteAssistantMessage(Utf8JsonWriter writer, JsonElement content, string? reasoning)
@@ -155,10 +229,31 @@ internal static class RequestBuilder
         writer.WriteString("reasoning_content", reasoning ?? string.Empty);
     }
 
-    private static void WriteUserOrSystemContent(Utf8JsonWriter writer, JsonElement content)
+    private static async Task WriteUserOrSystemContentAsync(
+        Utf8JsonWriter writer,
+        JsonElement content,
+        BlobReader? blobReader,
+        CancellationToken ct)
     {
         if (content.ValueKind == JsonValueKind.Array)
         {
+            var hasBlob = false;
+            foreach (var block in content.EnumerateArray())
+            {
+                if (block.TryGetProperty("type", out var blockType) && blockType.GetString() == "blob_ref")
+                {
+                    hasBlob = true;
+                    break;
+                }
+            }
+
+            if (hasBlob)
+            {
+                await WriteMultipartContentAsync(writer, content.EnumerateArray().Select(static block => block.Clone()), blobReader, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
             var text = new StringBuilder();
             foreach (var block in content.EnumerateArray())
             {
@@ -176,7 +271,69 @@ internal static class RequestBuilder
         writer.WriteString("content", string.Empty);
     }
 
-    private static void WriteToolMessage(Utf8JsonWriter writer, JsonElement content)
+    /// <summary>含附件的消息按 OpenAI 多段内容格式输出；图片走 image_url，PDF 等其他类型走 file。</summary>
+    private static async Task WriteMultipartContentAsync(
+        Utf8JsonWriter writer,
+        IEnumerable<JsonElement> content,
+        BlobReader? blobReader,
+        CancellationToken ct)
+    {
+        if (blobReader is null)
+        {
+            throw new InvalidOperationException("This request carries attachments but the Worker has no blob reader.");
+        }
+
+        writer.WriteStartArray("content");
+        foreach (var block in content)
+        {
+            var type = block.TryGetProperty("type", out var typeElement) ? typeElement.GetString() : null;
+            switch (type)
+            {
+                case "text":
+                    writer.WriteStartObject();
+                    writer.WriteString("type", "text");
+                    writer.WriteString("text", block.GetProperty("text").GetString() ?? string.Empty);
+                    writer.WriteEndObject();
+                    break;
+                case "blob_ref":
+                    var dataUrl = await blobReader.ReadAsDataUrlAsync(block.GetProperty("blob"), ct).ConfigureAwait(false);
+                    var mediaType = block.GetProperty("blob").GetProperty("contentType").GetString() ?? string.Empty;
+                    writer.WriteStartObject();
+                    if (mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        writer.WriteString("type", "image_url");
+                        writer.WriteStartObject("image_url");
+                        writer.WriteString("url", dataUrl);
+                        writer.WriteEndObject();
+                    }
+                    else if (mediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        writer.WriteString("type", "input_audio");
+                        writer.WriteStartObject("input_audio");
+                        writer.WriteString("data", TrimDataUrl(dataUrl));
+                        writer.WriteString("format", AudioFormat(mediaType));
+                        writer.WriteEndObject();
+                    }
+                    else
+                    {
+                        writer.WriteString("type", "file");
+                        writer.WriteStartObject("file");
+                        writer.WriteString("file_data", dataUrl);
+                        writer.WriteEndObject();
+                    }
+
+                    writer.WriteEndObject();
+                    break;
+                default:
+                    throw new NotSupportedException(
+                        $"Unsupported content block '{type}' in a message with attachments.");
+            }
+        }
+
+        writer.WriteEndArray();
+    }
+
+    private static void WriteToolMessage(Utf8JsonWriter writer, JsonElement content, List<JsonElement> pendingAttachments)
     {
         writer.WriteString("role", "tool");
         if (content.ValueKind != JsonValueKind.Array)
@@ -201,6 +358,10 @@ internal static class RequestBuilder
                         && part.TryGetProperty("text", out var partText))
                     {
                         text.Append(partText.GetString());
+                    }
+                    else if (part.TryGetProperty("type", out var blobType) && blobType.GetString() == "blob_ref")
+                    {
+                        pendingAttachments.Add(part.Clone());
                     }
                 }
             }
@@ -283,6 +444,19 @@ internal static class RequestBuilder
 
         return null;
     }
+
+    private static string TrimDataUrl(string dataUrl)
+    {
+        var separator = dataUrl.IndexOf(',');
+        return separator < 0 ? dataUrl : dataUrl[(separator + 1)..];
+    }
+
+    private static string AudioFormat(string mediaType) => mediaType.ToLowerInvariant() switch
+    {
+        "audio/mpeg" or "audio/mp3" => "mp3",
+        "audio/wav" or "audio/x-wav" => "wav",
+        _ => "wav"
+    };
 
     private static int FindLastAssistantToolCallIndex(JsonElement root)
     {
