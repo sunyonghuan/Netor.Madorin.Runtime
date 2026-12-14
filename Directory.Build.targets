@@ -10,6 +10,9 @@
     <StackTraceSupport>false</StackTraceSupport>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
+    <EventSourceSupport>false</EventSourceSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
   </PropertyGroup>
 
   <!-- 发布脚本传入 UsePublishAotCross 时引入交叉编译工具链。条件不能再要求 RuntimeIdentifier，否则 restore 阶段还没有 RID，包不会进入资源文件。 -->

@@ -434,8 +434,8 @@
     {
       "path": "serve",
       "usage": "madorin serve [options]",
-      "helpSha256": "4c4f9ce3a47fd5f3b2865a5a86e6c5a08f8efb36ac644ed9900860af8784a171",
-      "options": ["--config-dir", "--log-dir", "--instance", "--pipe-prefix", "--max-runs", "--http-port"],
+      "helpSha256": "2ccd17852342afcd7dd39d5088a51f8bc68d6714643195afd80156b294195c57",
+      "options": ["--config-dir", "--log-dir", "--instance", "--pipe-prefix", "--max-runs"],
       "arguments": [],
       "example": ["serve", "--workspace", "."]
     },

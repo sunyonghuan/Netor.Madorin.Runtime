@@ -11,10 +11,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.CommandLine" />
-  </ItemGroup>
-
-  <ItemGroup>
     <EmbeddedResource Include="assets\logo.png" LogicalName="Madorin.AI.Runtime.Cli.logo.png" />
   </ItemGroup>
 

@@ -1,4 +1,4 @@
-using System.CommandLine;
+using Madorin.AI.Runtime.Cli.CommandLine;
 using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Contracts.Serialization;

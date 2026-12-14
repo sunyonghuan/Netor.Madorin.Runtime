@@ -1,4 +1,4 @@
-using System.CommandLine;
+using Madorin.AI.Runtime.Cli.CommandLine;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Madorin.AI.Runtime.Cli;
@@ -19,7 +19,7 @@ public sealed class StandaloneControlCommandsStage7Tests
     public TestContext TestContext { get; set; }
 
     private static readonly string[] ControlSubcommands =
-        ["status", "sessions", "runs", "cancel", "credential"];
+        ["status", "sessions", "runs", "cancel", "credential", "shutdown"];
     private static readonly string[] RunsOptions = ["--instance", "--session"];
     private static readonly string[] CancelOptions = ["--instance", "--reason"];
     private static readonly string[] CredentialUpdateOptions =

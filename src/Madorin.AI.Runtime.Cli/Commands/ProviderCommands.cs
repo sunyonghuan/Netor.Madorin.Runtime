@@ -1,4 +1,4 @@
-using System.CommandLine;
+using Madorin.AI.Runtime.Cli.CommandLine;
 using Madorin.AI.Runtime.Cli.Config;
 using Madorin.AI.Runtime.Contracts;
 

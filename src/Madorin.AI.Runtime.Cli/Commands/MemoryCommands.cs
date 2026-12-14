@@ -1,5 +1,5 @@
 using System.ComponentModel;
-using System.CommandLine;
+using Madorin.AI.Runtime.Cli.CommandLine;
 using System.Diagnostics;
 using System.Text;
 using Madorin.AI.Runtime.Services.Memory;

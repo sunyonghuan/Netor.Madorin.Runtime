@@ -1,4 +1,4 @@
-using System.CommandLine;
+using Madorin.AI.Runtime.Cli.CommandLine;
 
 namespace Madorin.AI.Runtime.Cli.Commands;
 
