@@ -131,10 +131,10 @@ public sealed class DeepSeekWorkerProcessTests
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
-    public async Task Supervisor_SanitizesSpacedToolNamesAndRestoresToolId()
+    public async Task Supervisor_MapsToolNamesAndRestoresToolId()
     {
         const string toolCall =
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-space\",\"type\":\"function\",\"function\":{\"name\":\"Cancel_agent_job\",\"arguments\":\"{\\\"city\\\":\\\"Shanghai\\\"}\"}}]}}]}\n\n" +
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-space\",\"type\":\"function\",\"function\":{\"name\":\"tool-space\",\"arguments\":\"{\\\"city\\\":\\\"Shanghai\\\"}\"}}]}}]}\n\n" +
             "data: [DONE]\n\n";
         await using var server = await FakeProviderServer.StartAsync(
             _ => FakeProviderResponse.EventStream(new FakeProviderChunk(toolCall)),
@@ -163,6 +163,12 @@ public sealed class DeepSeekWorkerProcessTests
                                        "builtin",
                                        "Cancel agent job",
                                        "Cancel an agent job",
+                                       """{"type":"object"}"""),
+                                   new ToolDescriptor(
+                                       "tool-dot",
+                                       "builtin",
+                                       "cancel.job",
+                                       "Cancel a job",
                                        """{"type":"object"}""")
                                ],
                                CancellationToken: TestContext.CancellationToken),
@@ -173,13 +179,14 @@ public sealed class DeepSeekWorkerProcessTests
 
         Assert.IsFalse(events.OfType<InvocationFailedProviderEvent>().Any(), Describe(events));
         using var body = JsonDocument.Parse(Assert.ContainsSingle(server.Requests).Body);
-        var function = body.RootElement.GetProperty("tools")[0].GetProperty("function");
-        Assert.AreEqual("Cancel_agent_job", function.GetProperty("name").GetString());
+        var declaredTools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
+        Assert.AreEqual("tool-space", declaredTools[0].GetProperty("function").GetProperty("name").GetString());
+        Assert.AreEqual("cancel_job", declaredTools[1].GetProperty("function").GetProperty("name").GetString());
 
         var completed = Assert.ContainsSingle(events.OfType<ToolCallCompleteProviderEvent>());
         Assert.AreEqual("call-space", completed.CallId);
         Assert.AreEqual("tool-space", completed.ToolId);
-        Assert.AreEqual("Cancel_agent_job", completed.Name);
+        Assert.AreEqual("tool-space", completed.Name);
         Assert.AreEqual("""{"city":"Shanghai"}""", completed.ArgumentsJson);
     }
 

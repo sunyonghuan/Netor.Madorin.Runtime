@@ -1,10 +1,13 @@
+using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
 
 /// <summary>
 /// 把 Runtime 工具名映射为模型可接受的函数名，并在响应中还原为工具 ID。
-/// 合法的 DisplayName 直接使用，否则压成安全短名，仍不合法时编码 ToolId。
+/// 与宿主 ProviderToolNamePolicy 保持一致：合法 DisplayName 直接使用；
+/// 调用名风格的轻度非法名做短名化；描述性名称不压短名，回退编码 ToolId。
 /// </summary>
 internal static class ToolNamePolicy
 {
@@ -17,10 +20,13 @@ internal static class ToolNamePolicy
             return displayName!;
         }
 
-        var sanitized = Sanitize(displayName);
-        if (IsProviderSafe(sanitized))
+        if (IsCallNameStyle(displayName))
         {
-            return sanitized;
+            var sanitized = SanitizeForProvider(displayName);
+            if (IsProviderSafe(sanitized))
+            {
+                return sanitized;
+            }
         }
 
         return EncodeToolId(toolId);
@@ -41,7 +47,7 @@ internal static class ToolNamePolicy
         {
             if (string.Equals(tool.DisplayName, providerName, StringComparison.Ordinal)
                 || string.Equals(tool.ToolId, providerName, StringComparison.Ordinal)
-                || string.Equals(Sanitize(tool.DisplayName), providerName, StringComparison.Ordinal))
+                || string.Equals(SanitizeForProvider(tool.DisplayName), providerName, StringComparison.Ordinal))
             {
                 return tool.ToolId;
             }
@@ -59,7 +65,7 @@ internal static class ToolNamePolicy
 
         foreach (var character in name)
         {
-            if (!char.IsAsciiLetterOrDigit(character) && character is not '_' and not '-')
+            if (!IsAsciiLetterOrDigit(character) && character is not '_' and not '-')
             {
                 return false;
             }
@@ -68,18 +74,43 @@ internal static class ToolNamePolicy
         return true;
     }
 
-    private static string Sanitize(string? name)
+    private static bool IsCallNameStyle(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return false;
+        }
+
+        foreach (var character in name)
+        {
+            if (IsAsciiLetterOrDigit(character) || character is '_' or '-' or '.' or '/' or ':' or '@')
+            {
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string SanitizeForProvider(string? name)
     {
         if (string.IsNullOrEmpty(name))
         {
             return string.Empty;
         }
 
+        if (IsProviderSafe(name))
+        {
+            return name;
+        }
+
         var builder = new StringBuilder(name.Length);
         var lastWasUnderscore = false;
         foreach (var character in name)
         {
-            if (char.IsAsciiLetterOrDigit(character) || character is '-' or '_')
+            if (IsAsciiLetterOrDigit(character) || character is '-' or '_')
             {
                 builder.Append(character);
                 lastWasUnderscore = character == '_';
@@ -99,28 +130,60 @@ internal static class ToolNamePolicy
         }
 
         var result = builder.ToString().Trim('_');
-        return result.Length > MaximumNameLength ? result[..MaximumNameLength].TrimEnd('_') : result;
+        if (result.Length > MaximumNameLength)
+        {
+            result = result[..MaximumNameLength].TrimEnd('_');
+        }
+
+        return result;
     }
 
     private static string EncodeToolId(string toolId)
     {
         var builder = new StringBuilder(toolId.Length + 8);
-        foreach (var character in toolId)
+        Span<byte> bytes = stackalloc byte[4];
+        foreach (var rune in toolId.EnumerateRunes())
         {
-            if (char.IsAsciiLetterOrDigit(character))
+            if (rune.IsAscii && IsAsciiLetterOrDigit((char)rune.Value))
             {
-                builder.Append(character);
+                builder.Append((char)rune.Value);
             }
-            else if (character == '-')
+            else if (rune.Value == '-')
+            {
+                builder.Append('-');
+            }
+            else if (rune.Value == '_')
+            {
+                builder.Append('_');
+            }
+            else if (rune.Value == '.')
             {
                 builder.Append("__");
             }
             else
             {
-                builder.Append('u').Append(((int)character).ToString("X4"));
+                var byteCount = rune.EncodeToUtf8(bytes);
+                for (var index = 0; index < byteCount; index++)
+                {
+                    builder.Append("_x");
+                    builder.Append(bytes[index].ToString("X2", CultureInfo.InvariantCulture));
+                }
             }
         }
 
-        return builder.ToString();
+        if (builder.Length <= MaximumNameLength)
+        {
+            return builder.ToString();
+        }
+
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(toolId)));
+        const int hashLength = 12;
+        var prefixLength = MaximumNameLength - hashLength - 2;
+        return string.Concat(builder.ToString(0, prefixLength), "__", hash.AsSpan(0, hashLength));
     }
+
+    private static bool IsAsciiLetterOrDigit(char character) =>
+        character is >= 'A' and <= 'Z'
+        or >= 'a' and <= 'z'
+        or >= '0' and <= '9';
 }
