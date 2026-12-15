@@ -572,6 +572,26 @@ public sealed class ExpertOrchestrationRegressionTests
     }
 
     [TestMethod]
+    public async Task AutomaticSummary_DoesNotRecompactOnEveryToolRoundWhenTriggerIsNearTail()
+    {
+        var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}");
+        await using var fixture = await Fixture.CreateAsync(withTools: true, initialCatalog: new ToolCatalogSnapshot("0", "0", [descriptor]));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "document-fact:" + new string('d', 12_000));
+        fixture.Primary.FileReadRounds = 6;
+        // 尾部保留 4 条、阈值 5：修复前压缩后的尾部加一轮即再次触发，每轮都会重新摘要。
+        var policy = new ExpertContextPolicy("Summary", 60_000, TailMessageCount: 4,
+            SummaryProviderId: "child", SummaryModelId: "child-model", SummaryRequired: true, TriggerMessageCount: 5);
+        var events = await fixture.RunWithSummaryAsync("child", "child-model", true, false, policy);
+        Assert.IsTrue(events.Any(item => item.MessageType == MessageTypes.RunCompleted));
+        var compactionCount = events.Count(item => item.MessageType == MessageTypes.RunStatusChanged
+            && item.Payload.GetProperty("phase").GetString() == "context-compaction-completed");
+        var requestCount = fixture.Primary.Requests.Count;
+        Assert.IsGreaterThan(1, requestCount);
+        // 修复前每轮都会触发一次摘要；修复后至少隔一轮才会再次压缩。
+        Assert.IsLessThan(requestCount / 2.0, compactionCount);
+    }
+
+    [TestMethod]
     public async Task OversizedToolResult_WithUnavailableSummaryStopsBeforeTheNextModelRequest()
     {
         var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}");

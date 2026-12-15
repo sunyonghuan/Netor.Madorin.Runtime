@@ -13,7 +13,19 @@ public sealed partial class ExpertModeOrchestrator
     private sealed record PreparedProjection(ContextProjectionBuilder.Result Projection, int UncoveredCount,
         bool CacheHit, string? Reason, long RetryAfter = 0)
     {
-        public long NextCountCheck(int threshold) => RetryAfter != 0 ? (long)UncoveredCount + 1 : Math.Max(threshold, (long)UncoveredCount + 1);
+        /// <summary>
+        /// 压缩后未覆盖数会回落到保留尾部大小；若检查点只比它多 1，下一轮工具调用立即再次触发压缩。
+        /// 因此压缩后的检查点必须相对阈值留出增量，而非相对当前尾部。
+        /// </summary>
+        public long NextCountCheck(int threshold)
+        {
+            var safeThreshold = Math.Max(threshold, 1);
+            // 压缩后未覆盖数等于保留尾部；再次触发前至少再累积到阈值所需的增量。
+            // 每轮工具调用至少新增 assistant + tool result 两条，因此检查点至少要高出 3 条，
+            // 才能保证压缩后至少隔一轮才允许再次压缩。
+            var increment = Math.Max(3, safeThreshold - Math.Max(0, UncoveredCount));
+            return RetryAfter != 0 ? (long)UncoveredCount + 1 : (long)UncoveredCount + increment;
+        }
     }
 
     private sealed record CompactionStage(string Phase, int Attempt = 1);
@@ -93,6 +105,7 @@ public sealed partial class ExpertModeOrchestrator
         Action<CompactionStage> report, CancellationToken ct)
     {
         var useSummary = IsSummaryStrategy(policy.Strategy);
+        var tailSize = policy.TailMessageCount is > 0 ? policy.TailMessageCount.Value : 8;
         var system = request.Messages[0];
         RuntimeProviderRequest WithHistory(RuntimeProviderMessage[] messages) => request with
         {
@@ -143,7 +156,6 @@ public sealed partial class ExpertModeOrchestrator
             return new(window with { EstimatedTokens = estimate.Tokens, EstimateSource = estimate.Source }, uncovered, false, resolved.CacheMissReason);
         }
 
-        var tailSize = policy.TailMessageCount is > 0 ? policy.TailMessageCount.Value : 8;
         var prefix = SummaryProjectionResolver.GetCompressiblePrefixCount(source, tailSize);
         if (overBudget && tailSize > 1)
         {
