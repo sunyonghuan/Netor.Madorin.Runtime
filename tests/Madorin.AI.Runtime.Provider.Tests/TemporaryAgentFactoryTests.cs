@@ -9,7 +9,7 @@ public sealed class TemporaryAgentFactoryTests
     private static readonly string[] ParentTools = ["mcli_fs_attach", "mcli_memory_read", "mcli_command"];
     private static readonly string[] RequestedTools = ["mcli_fs_attach", "mcli_memory_read", "mcli_command"];
     private static readonly string[] ReadOnlyTools = ["mcli_fs_attach"];
-    private static readonly string[] ActualTools = ["mcli_fs_attach", "mcli_memory_read"];
+    private static readonly string[] ActualTools = ["mcli_fs_attach", "mcli_memory_read", "mcli_command"];
     private static readonly string[] Capabilities = ["csharp.analysis"];
 
     [TestMethod]
@@ -35,7 +35,7 @@ public sealed class TemporaryAgentFactoryTests
         CollectionAssert.AreEquivalent(ActualTools, agent.AllowedToolIds);
         Assert.IsNotNull(agent.AllowedToolIds);
         Assert.Contains("mcli_fs_attach", agent.AllowedToolIds);
-        Assert.DoesNotContain("mcli_command", agent.AllowedToolIds);
+        Assert.Contains("mcli_command", agent.AllowedToolIds);
         CollectionAssert.AreEquivalent(Capabilities, agent.Capabilities);
     }
 

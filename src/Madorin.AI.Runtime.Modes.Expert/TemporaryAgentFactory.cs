@@ -14,7 +14,6 @@ internal static class TemporaryAgentFactory
 
     private static readonly HashSet<string> DangerousTools = new(StringComparer.Ordinal)
     {
-        "mcli_command",
         "mcli_memory_write",
         "mcli_memory_append",
         "mcli_memory_update",
@@ -57,8 +56,15 @@ internal static class TemporaryAgentFactory
         var capabilities = requestedCapabilities is { Length: > 0 }
             ? requestedCapabilities.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
             : parent.Capabilities;
+        var commandAllowed = allowedTools.Contains(
+            "mcli_command",
+            StringComparer.Ordinal);
         var prompt = $"You are a temporary {role}. Complete only this one task and return a concise factual result. " +
-            "Only use the explicitly allowed tools. Do not run processes, access the network, delegate to another agent, or create plans.\n\n" +
+            "Only use the explicitly allowed tools. " +
+            (commandAllowed
+                ? "Command execution is allowed; the Runtime requests approval for the requested working directory before running."
+                : "Do not run processes, access the network, delegate to another agent, or create plans.") +
+            "\n\n" +
             $"Task:\n{task}";
 
         return new AgentRef(

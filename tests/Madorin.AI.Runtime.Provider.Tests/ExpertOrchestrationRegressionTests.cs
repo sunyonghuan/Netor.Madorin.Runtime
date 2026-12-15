@@ -433,6 +433,20 @@ public sealed class ExpertOrchestrationRegressionTests
     }
 
     [TestMethod]
+    public async Task Delegate_TemporaryAgent_AllowsCommandToolWhenExplicitlyGranted()
+    {
+        await using var fixture = await Fixture.CreateAsync(withTools: true);
+        await fixture.StartAsync();
+        var result = await fixture.RouteAsync("RouteDelegateAgentToolAsync", "mcli_delegate_agent",
+            """{"agentName":"unmatched","task":"inspect","createIfMissing":true,"temporary":true,"allowedToolIds":["mcli_fs_attach","mcli_command"]}""");
+        Assert.IsTrue(result.Success);
+        string[] expected = ["mcli_fs_attach", "mcli_command"];
+        CollectionAssert.AreEquivalent(
+            expected,
+            fixture.Primary.Requests.Single().Tools!.Select(tool => tool.ToolId).ToArray());
+    }
+
+    [TestMethod]
     public async Task UpdateStepStatus_RejectsAmbiguousPrimaryEvidenceOwnership()
     {
         await using var fixture = await Fixture.CreateAsync();
