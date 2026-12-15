@@ -602,12 +602,7 @@ public sealed class ToolAuthorizationService(
     /// </summary>
     private static bool IsDefaultAllowedTool(string toolId) =>
         string.Equals(toolId, "mcli_memory_read", StringComparison.Ordinal)
-        || string.Equals(toolId, "mcli_fs_read", StringComparison.Ordinal)
         || string.Equals(toolId, "mcli_fs_attach", StringComparison.Ordinal)
-        || string.Equals(toolId, "mcli_fs_list", StringComparison.Ordinal)
-        || string.Equals(toolId, "mcli_fs_stat", StringComparison.Ordinal)
-        || string.Equals(toolId, "mcli_fs_inspect", StringComparison.Ordinal)
-        || string.Equals(toolId, "mcli_fs_search", StringComparison.Ordinal)
         || string.Equals(toolId, "mcli_delegate_agent", StringComparison.Ordinal)
         || string.Equals(toolId, "mcli_agent_job_create", StringComparison.Ordinal)
         || string.Equals(toolId, "mcli_agent_job_create_many", StringComparison.Ordinal)

@@ -72,7 +72,7 @@ public sealed class ToolCatalogStoreTests
         Assert.IsFalse(first.Tools.Any(static tool =>
             tool.ToolId == "mcli_fs_list"));
         Assert.IsTrue(first.Tools.Any(static tool =>
-            tool.ToolId == BuiltinToolRegistry.FileInspectToolId));
+            tool.ToolId == BuiltinToolRegistry.FileAttachToolId));
     }
 
     [TestMethod]

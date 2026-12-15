@@ -121,7 +121,7 @@ public sealed class CommandFailureRecoveryTests
                 Assert.IsFalse(failure.Success);
                 var error = string.Concat(failure.Content.OfType<TextContentBlock>().Select(t => t.Text));
                 StringAssert.Contains(error, "8 KB limit");
-                StringAssert.Contains(error, "mcli_fs_write");
+                StringAssert.Contains(error, "script file");
                 StringAssert.Contains(error, "stdin");
                 ObservedFailure = true;
             }

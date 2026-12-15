@@ -56,27 +56,10 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
         JsonElement arguments,
         string workspaceRoot) => toolId switch
         {
-            BuiltinToolRegistry.FileInspectToolId => InspectScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.FileReadToolId => FileReadScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetRequiredString(arguments, "path"),
-                "file read"),
             BuiltinToolRegistry.FileAttachToolId => FileReadScope(
                 workspaceRoot,
                 BuiltinFsToolExecutor.GetRequiredString(arguments, "path"),
                 "file attachment read"),
-            BuiltinToolRegistry.FileSearchToolId => FileReadScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetRequiredString(arguments, "path"),
-                "bounded text search"),
-            BuiltinToolRegistry.FileWriteToolId => WriteMergedScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.FileCopyToolId => FileCopyScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.FileMoveToolId => FileMoveScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.FileDeleteToolId => FileDeleteScope(workspaceRoot, arguments),
-            BuiltinToolRegistry.FileEditToolId => FileModifyScope(
-                workspaceRoot,
-                arguments,
-                "edit lines"),
             BuiltinToolRegistry.MemoryReadToolId => MemoryScope(arguments, "read memory", canGrantForRun: true),
             BuiltinToolRegistry.MemoryWriteToolId => MemoryWriteScope(arguments),
             BuiltinToolRegistry.CommandToolId => CommandScope(workspaceRoot, arguments),
@@ -172,40 +155,6 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
             canGrantForRun: true);
     }
 
-    private static ToolRequestedScope InspectScope(string workspaceRoot, JsonElement arguments)
-    {
-        var mode = BuiltinFsToolExecutor.GetRequiredString(arguments, "mode");
-        return mode switch
-        {
-            "list" => FileReadScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetOptionalString(arguments, "path") ?? ".",
-                "directory listing"),
-            "stat" => FileReadScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetRequiredString(arguments, "path"),
-                "path metadata"),
-            _ => throw new InvalidDataException("Inspect mode must be list or stat.")
-        };
-    }
-
-    private static ToolRequestedScope WriteMergedScope(string workspaceRoot, JsonElement arguments)
-    {
-        var mode = BuiltinFsToolExecutor.GetRequiredString(arguments, "mode");
-        return mode switch
-        {
-            "append" => FileModifyScope(workspaceRoot, arguments, "append text"),
-            "mkdir" => DirectoryCreateScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetRequiredString(arguments, "path")),
-            "create" or "overwrite" => FileWriteScope(
-                workspaceRoot,
-                BuiltinFsToolExecutor.GetRequiredString(arguments, "path")),
-            _ => throw new InvalidDataException(
-                "Write mode must be create, overwrite, append, or mkdir.")
-        };
-    }
-
     private static ToolRequestedScope MemoryWriteScope(JsonElement arguments)
     {
         var operation = BuiltinMemoryToolExecutor.GetRequiredString(arguments, "operation");
@@ -243,82 +192,6 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
             canGrantForRun: true);
     }
 
-    private static ToolRequestedScope FileWriteScope(string workspaceRoot, string requestedPath)
-    {
-        var path = BuiltinFsPathPolicy.ResolveRequestedPath(workspaceRoot, requestedPath);
-        var overwrite = File.Exists(path) || Directory.Exists(path);
-        return Create(
-            BuiltinFsPathPolicy.GetRequestedTargetSummary(workspaceRoot, path),
-            overwrite ? "overwrite existing path" : "create file",
-            writeRoots: [path],
-            allowOverwrite: overwrite,
-            canGrantForRun: true);
-    }
-
-    private static ToolRequestedScope DirectoryCreateScope(
-        string workspaceRoot,
-        string requestedPath)
-    {
-        var path = BuiltinFsPathPolicy.ResolveRequestedPath(workspaceRoot, requestedPath);
-        return Create(
-            BuiltinFsPathPolicy.GetRequestedTargetSummary(workspaceRoot, path),
-            "create directory",
-            writeRoots: [path],
-            canGrantForRun: true);
-    }
-
-    private static ToolRequestedScope FileCopyScope(string workspaceRoot, JsonElement arguments)
-    {
-        var source = ResolvePath(workspaceRoot, arguments, "source");
-        var destination = ResolvePath(workspaceRoot, arguments, "destination");
-        var overwrite = File.Exists(destination) || Directory.Exists(destination);
-        return Create(
-            JoinTargets(workspaceRoot, source, destination),
-            overwrite ? "copy and overwrite destination" : "copy file",
-            readRoots: [source],
-            writeRoots: [destination],
-            allowOverwrite: overwrite,
-            canGrantForRun: !overwrite);
-    }
-
-    private static ToolRequestedScope FileMoveScope(string workspaceRoot, JsonElement arguments)
-    {
-        var source = ResolvePath(workspaceRoot, arguments, "source");
-        var destination = ResolvePath(workspaceRoot, arguments, "destination");
-        return Create(
-            JoinTargets(workspaceRoot, source, destination),
-            "move path",
-            writeRoots: [source, destination],
-            allowOverwrite: File.Exists(destination) || Directory.Exists(destination),
-            allowMove: true);
-    }
-
-    private static ToolRequestedScope FileDeleteScope(string workspaceRoot, JsonElement arguments)
-    {
-        var path = ResolvePath(workspaceRoot, arguments, "path");
-        return Create(
-            BuiltinFsPathPolicy.GetRequestedTargetSummary(workspaceRoot, path),
-            "delete path",
-            writeRoots: [path],
-            allowDelete: true,
-            canGrantForRun: true);
-    }
-
-    private static ToolRequestedScope FileModifyScope(
-        string workspaceRoot,
-        JsonElement arguments,
-        string detail)
-    {
-        var path = ResolvePath(workspaceRoot, arguments, "path");
-        return Create(
-            BuiltinFsPathPolicy.GetRequestedTargetSummary(workspaceRoot, path),
-            detail,
-            readRoots: [path],
-            writeRoots: [path],
-            allowOverwrite: true,
-            canGrantForRun: true);
-    }
-
     private static ToolRequestedScope MemoryScope(
         JsonElement arguments,
         string detail,
@@ -349,18 +222,6 @@ public sealed class BuiltinToolConsentScopeResolver : IToolConsentScopeResolver
                 $"{script.Length} script characters; stdin {standardInput?.Length ?? 0} characters",
             canGrantForRun: true) with { CommandWorkingDirectory = workingDirectory };
     }
-
-    private static string ResolvePath(
-        string workspaceRoot,
-        JsonElement arguments,
-        string propertyName) =>
-        BuiltinFsPathPolicy.ResolveRequestedPath(
-            workspaceRoot,
-            BuiltinFsToolExecutor.GetRequiredString(arguments, propertyName));
-
-    private static string JoinTargets(string workspaceRoot, string source, string destination) =>
-        $"{BuiltinFsPathPolicy.GetRequestedTargetSummary(workspaceRoot, source)} -> " +
-        BuiltinFsPathPolicy.GetRequestedTargetSummary(workspaceRoot, destination);
 
     private static ToolRequestedScope Create(
         string targetSummary,

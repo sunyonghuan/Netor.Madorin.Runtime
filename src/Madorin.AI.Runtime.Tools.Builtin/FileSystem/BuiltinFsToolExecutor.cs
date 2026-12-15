@@ -1,38 +1,19 @@
-using System.Text;
 using System.Text.Json;
-using Madorin.AI.Runtime.Core.Concurrency;
 using Madorin.AI.Runtime.Tools.Abstractions;
 
 namespace Madorin.AI.Runtime.Tools.Builtin;
 
 public sealed partial class BuiltinFsToolExecutor : IToolExecutor
 {
-    private const int MaxFileSizeBytes = 1024 * 1024;
-    private const int MaxListEntries = 10_000;
-
-    private static readonly UTF8Encoding Utf8 = new(
-        encoderShouldEmitUTF8Identifier: false,
-        throwOnInvalidBytes: true);
-    private readonly WorkspaceMutationLock _workspaceMutationLock;
     private readonly IToolResultBlobStore? _blobStore;
 
-    public BuiltinFsToolExecutor(WorkspaceMutationLock? workspaceMutationLock = null,
-        IToolResultBlobStore? blobStore = null)
+    public BuiltinFsToolExecutor(IToolResultBlobStore? blobStore = null)
     {
-        _workspaceMutationLock = workspaceMutationLock ?? new WorkspaceMutationLock();
         _blobStore = blobStore;
     }
 
     public bool CanExecute(string toolId) =>
-        string.Equals(toolId, BuiltinToolRegistry.FileInspectToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileReadToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileAttachToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileWriteToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileCopyToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileMoveToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileDeleteToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileSearchToolId, StringComparison.Ordinal)
-        || string.Equals(toolId, BuiltinToolRegistry.FileEditToolId, StringComparison.Ordinal);
+        string.Equals(toolId, BuiltinToolRegistry.FileAttachToolId, StringComparison.Ordinal);
 
     public ValueTask<IPreparedToolExecution> PrepareAsync(
         ToolInvocation invocation,
@@ -65,6 +46,32 @@ public sealed partial class BuiltinFsToolExecutor : IToolExecutor
         {
             return Failure(invocation, ex.Message);
         }
+    }
+
+    private FsPreparedExecution PrepareCore(ToolInvocation invocation)
+    {
+        if (!CanExecute(invocation.ToolId))
+        {
+            throw new InvalidOperationException("The file executor cannot execute this tool.");
+        }
+
+        var permission = invocation.PermissionContext
+            ?? throw new UnauthorizedAccessException("A tool permission grant is required.");
+        if (!string.Equals(permission.RunId, invocation.RunId, StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException(
+                "The tool permission grant belongs to another Run.");
+        }
+
+        using var document = JsonDocument.Parse(invocation.ArgumentsJson);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonException("Tool arguments must be a JSON object.");
+        }
+
+        var arguments = document.RootElement.Clone();
+        var policy = new BuiltinFsPathPolicy(permission);
+        return PrepareAttach(invocation, arguments, policy);
     }
 
     internal static string GetRequiredString(JsonElement arguments, string propertyName) =>

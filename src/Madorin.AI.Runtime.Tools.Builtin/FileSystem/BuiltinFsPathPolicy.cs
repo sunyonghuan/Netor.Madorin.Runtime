@@ -28,8 +28,6 @@ internal sealed class BuiltinFsPathPolicy
 
     public string ResolveReadPath(string path) => Resolve(path, _readRoots, "read");
 
-    public string ResolveWritePath(string path) => Resolve(path, _writeRoots, "write");
-
     public PinnedPath PinReadFile(string path, bool allowDeleteSharing = false)
     {
         var resolvedPath = ResolveReadPath(path);
@@ -45,57 +43,6 @@ internal sealed class BuiltinFsPathPolicy
                 resolvedPath,
                 isDirectory: false,
                 allowDeleteSharing));
-    }
-
-    public PinnedPath PinReadDirectory(string path)
-    {
-        var resolvedPath = ResolveReadPath(path);
-        if (!Directory.Exists(resolvedPath))
-        {
-            throw new DirectoryNotFoundException($"Directory '{path}' was not found.");
-        }
-
-        return new PinnedPath(
-            resolvedPath,
-            resolvedPath,
-            BuiltinFsHandle.Open(resolvedPath, isDirectory: true));
-    }
-
-    public PinnedPath PinWriteParent(string path)
-    {
-        var resolvedPath = ResolveWritePath(path);
-        var parent = Path.GetDirectoryName(resolvedPath)
-            ?? throw new InvalidDataException("The path has no parent directory.");
-        EnsureNoLinks(parent);
-        if (!Directory.Exists(parent))
-        {
-            throw new DirectoryNotFoundException(
-                $"Parent directory for '{path}' was not found.");
-        }
-
-        return new PinnedPath(
-            resolvedPath,
-            parent,
-            BuiltinFsHandle.Open(parent, isDirectory: true));
-    }
-
-    public PinnedPath PinWriteAncestor(string path)
-    {
-        var resolvedPath = ResolveWritePath(path);
-        var ancestor = Path.GetDirectoryName(resolvedPath)
-            ?? throw new InvalidDataException("The path has no parent directory.");
-        while (!Directory.Exists(ancestor))
-        {
-            ancestor = Path.GetDirectoryName(ancestor)
-                ?? throw new DirectoryNotFoundException(
-                    $"No existing parent directory was found for '{path}'.");
-        }
-
-        EnsureNoLinks(ancestor);
-        return new PinnedPath(
-            resolvedPath,
-            ancestor,
-            BuiltinFsHandle.Open(ancestor, isDirectory: true));
     }
 
     public string GetTargetSummary(string path)

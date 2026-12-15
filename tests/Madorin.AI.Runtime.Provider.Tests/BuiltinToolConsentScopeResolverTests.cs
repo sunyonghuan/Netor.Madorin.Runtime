@@ -42,7 +42,7 @@ public sealed class BuiltinToolConsentScopeResolverTests
     }
 
     [TestMethod]
-    public void Resolve_FileReadWithChineseAndSpaces_UsesExactNormalizedTarget()
+    public void Resolve_AttachmentWithChineseAndSpaces_UsesExactNormalizedTarget()
     {
         var relativePath = Path.Combine("资料 目录", "说明 文件.txt");
         var fullPath = Path.Combine(_workspace, relativePath);
@@ -51,7 +51,7 @@ public sealed class BuiltinToolConsentScopeResolverTests
         var jsonPath = relativePath.Replace('\\', '/');
 
         var resolution = Resolve(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             $$"""{"path":"{{jsonPath}}"}""");
 
         Assert.IsTrue(resolution.IsSuccess, resolution.Error);
@@ -64,48 +64,9 @@ public sealed class BuiltinToolConsentScopeResolverTests
     }
 
     [TestMethod]
-    public void Resolve_NewFileWrite_UsesExactTargetAndAllowsRunGrant()
-    {
-        var target = Path.Combine(_workspace, "output", "result.txt");
-        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-
-        var resolution = Resolve(
-            BuiltinToolRegistry.FileWriteToolId,
-            """{"path":"output/result.txt","content":"secret","encoding":"utf-8","mode":"create"}""");
-
-        Assert.IsTrue(resolution.IsSuccess, resolution.Error);
-        Assert.IsNotNull(resolution.Scope);
-        CollectionAssert.AreEqual(
-            new[] { Path.GetFullPath(target) },
-            resolution.Scope.AllowedWriteRoots);
-        Assert.IsFalse(resolution.Scope.AllowOverwrite);
-        Assert.IsTrue(resolution.Scope.CanGrantForRun);
-        Assert.DoesNotContain("secret", resolution.Scope.DetailSummary, StringComparison.Ordinal);
-    }
-
-    [TestMethod]
-    public void Resolve_ExistingFileWrite_IsOverwriteAndAllowsRunGrant()
-    {
-        var target = Path.Combine(_workspace, "existing.txt");
-        File.WriteAllText(target, "existing");
-
-        var resolution = Resolve(
-            BuiltinToolRegistry.FileWriteToolId,
-            """{"path":"existing.txt","content":"replacement","encoding":"utf-8","mode":"overwrite","expectedHash":"0000000000000000000000000000000000000000000000000000000000000000"}""");
-
-        Assert.IsTrue(resolution.IsSuccess, resolution.Error);
-        Assert.IsNotNull(resolution.Scope);
-        CollectionAssert.AreEqual(
-            new[] { Path.GetFullPath(target) },
-            resolution.Scope.AllowedWriteRoots);
-        Assert.IsTrue(resolution.Scope.AllowOverwrite);
-        Assert.IsTrue(resolution.Scope.CanGrantForRun);
-    }
-
-    [TestMethod]
-    [DataRow(BuiltinToolRegistry.FileReadToolId, "{\"path\":\"../outside.txt\"}")]
-    [DataRow(BuiltinToolRegistry.FileReadToolId, "{\"path\":\"\\\\server\\share\\file.txt\"}")]
-    [DataRow(BuiltinToolRegistry.FileReadToolId, "{\"path\":\"\\\\?\\C:\\Windows\\win.ini\"}")]
+    [DataRow(BuiltinToolRegistry.FileAttachToolId, "{\"path\":\"../outside.txt\"}")]
+    [DataRow(BuiltinToolRegistry.FileAttachToolId, "{\"path\":\"\\\\server\\share\\file.txt\"}")]
+    [DataRow(BuiltinToolRegistry.FileAttachToolId, "{\"path\":\"\\\\?\\C:\\Windows\\win.ini\"}")]
     [DataRow(BuiltinToolRegistry.CommandToolId, "{\"fileName\":\"tools/dotnet\"}")]
     public void Resolve_UnsafeOrDynamicTarget_FailsClosed(string toolId, string argumentsJson)
     {
@@ -209,34 +170,6 @@ public sealed class BuiltinToolConsentScopeResolverTests
     }
 
     [TestMethod]
-    public void Resolve_InspectAndMergedWrite_MatchLegacyScopes()
-    {
-        var list = Resolve(
-            BuiltinToolRegistry.FileInspectToolId,
-            """{"mode":"list","path":"."}""");
-        var stat = Resolve(
-            BuiltinToolRegistry.FileInspectToolId,
-            """{"mode":"stat","path":"existing.txt"}""");
-        File.WriteAllText(Path.Combine(_workspace, "existing.txt"), "existing");
-        var append = Resolve(
-            BuiltinToolRegistry.FileWriteToolId,
-            """{"path":"existing.txt","mode":"append","content":"more","encoding":"utf-8","expectedHash":"hash"}""");
-        var mkdir = Resolve(
-            BuiltinToolRegistry.FileWriteToolId,
-            """{"path":"docs","mode":"mkdir"}""");
-
-        Assert.IsTrue(list.IsSuccess, list.Error);
-        Assert.AreEqual("directory listing", list.Scope!.DetailSummary);
-        Assert.IsTrue(stat.IsSuccess, stat.Error);
-        Assert.AreEqual("path metadata", stat.Scope!.DetailSummary);
-        Assert.IsTrue(append.IsSuccess, append.Error);
-        Assert.AreEqual("append text", append.Scope!.DetailSummary);
-        Assert.IsTrue(append.Scope.AllowOverwrite);
-        Assert.IsTrue(mkdir.IsSuccess, mkdir.Error);
-        Assert.AreEqual("create directory", mkdir.Scope!.DetailSummary);
-    }
-
-    [TestMethod]
     public void Resolve_ExpertPlanTools_AreRunScopedWithoutFilesystemPermissions()
     {
         var toolIds = new[]
@@ -259,54 +192,6 @@ public sealed class BuiltinToolConsentScopeResolverTests
             Assert.IsEmpty(resolution.Scope.AllowedReadRoots);
             Assert.IsEmpty(resolution.Scope.AllowedWriteRoots);
         }
-    }
-
-    [TestMethod]
-    public void Resolve_DestructiveFileOperations_AreExactAndOnceOnly()
-    {
-        var source = Path.Combine(_workspace, "source.txt");
-        File.WriteAllText(source, "source");
-        var move = Resolve(
-            BuiltinToolRegistry.FileMoveToolId,
-            """{"source":"source.txt","destination":"moved.txt"}""");
-        var delete = Resolve(
-            BuiltinToolRegistry.FileDeleteToolId,
-            """{"path":"source.txt"}""");
-        var patch = Resolve(
-            BuiltinToolRegistry.FileEditToolId,
-            """{"path":"source.txt","encoding":"utf-8","expectedHash":"hash","operations":[{"type":"replace","startLine":1,"endLine":1,"content":"secret"}]}""");
-
-        Assert.IsTrue(move.IsSuccess, move.Error);
-        Assert.IsNotNull(move.Scope);
-        CollectionAssert.AreEquivalent(
-            new[]
-            {
-                Path.GetFullPath(source),
-                Path.GetFullPath(Path.Combine(_workspace, "moved.txt"))
-            },
-            move.Scope.AllowedWriteRoots);
-        Assert.IsTrue(move.Scope.AllowMove);
-        Assert.IsFalse(move.Scope.CanGrantForRun);
-
-        Assert.IsTrue(delete.IsSuccess, delete.Error);
-        Assert.IsNotNull(delete.Scope);
-        CollectionAssert.AreEqual(
-            new[] { Path.GetFullPath(source) },
-            delete.Scope.AllowedWriteRoots);
-        Assert.IsTrue(delete.Scope.AllowDelete);
-        Assert.IsTrue(delete.Scope.CanGrantForRun);
-
-        Assert.IsTrue(patch.IsSuccess, patch.Error);
-        Assert.IsNotNull(patch.Scope);
-        CollectionAssert.AreEqual(
-            new[] { Path.GetFullPath(source) },
-            patch.Scope.AllowedReadRoots);
-        CollectionAssert.AreEqual(
-            new[] { Path.GetFullPath(source) },
-            patch.Scope.AllowedWriteRoots);
-        Assert.IsTrue(patch.Scope.AllowOverwrite);
-        Assert.IsTrue(patch.Scope.CanGrantForRun);
-        Assert.DoesNotContain("secret", patch.Scope.DetailSummary, StringComparison.Ordinal);
     }
 
     private ToolConsentScopeResolution Resolve(string toolId, string argumentsJson)

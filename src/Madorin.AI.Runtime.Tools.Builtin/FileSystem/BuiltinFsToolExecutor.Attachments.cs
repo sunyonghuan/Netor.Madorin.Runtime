@@ -132,4 +132,35 @@ public sealed partial class BuiltinFsToolExecutor
             return read;
         }
     }
+
+    private sealed class FsPreparedExecution(
+        string targetSummary,
+        Func<CancellationToken, Task<ToolResult>> execute,
+        IDisposable[] resources) : IPreparedToolExecution
+    {
+        private readonly Func<CancellationToken, Task<ToolResult>> _execute = execute;
+        private readonly IDisposable[] _resources = resources;
+        private int _disposed;
+
+        public string TargetSummary { get; } = targetSummary;
+
+        public Task<ToolResult> ExecuteAsync(CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            return _execute(ct);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                for (var index = _resources.Length - 1; index >= 0; index--)
+                {
+                    _resources[index].Dispose();
+                }
+            }
+
+            return ValueTask.CompletedTask;
+        }
+    }
 }

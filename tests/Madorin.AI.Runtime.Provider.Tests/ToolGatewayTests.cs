@@ -41,9 +41,9 @@ public sealed class ToolGatewayTests
     [TestMethod]
     public async Task ExecuteAsync_PathContainsParentSegment_RejectsAccess()
     {
-        var executor = new BuiltinFsToolExecutor();
+        var executor = new BuiltinFsToolExecutor(blobStore: new RecordingBlobStore());
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             CreateArguments(("path", "../outside.txt")));
 
         var result = await executor.ExecuteAsync(invocation, TestContext.CancellationToken);
@@ -62,9 +62,9 @@ public sealed class ToolGatewayTests
             Path.Join(reservedDirectory, "secret.txt"),
             "secret",
             TestContext.CancellationToken);
-        var executor = new BuiltinFsToolExecutor();
+        var executor = new BuiltinFsToolExecutor(blobStore: new RecordingBlobStore());
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             CreateArguments(("path", ".madorin/secret.txt")));
 
         var result = await executor.ExecuteAsync(invocation, TestContext.CancellationToken);
@@ -77,9 +77,9 @@ public sealed class ToolGatewayTests
     [TestMethod]
     public async Task ExecuteAsync_PathUsesMadorinCaseVariant_RejectsAccess()
     {
-        var executor = new BuiltinFsToolExecutor();
+        var executor = new BuiltinFsToolExecutor(blobStore: new RecordingBlobStore());
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             CreateArguments(("path", ".MADORIN/memory.md")));
 
         var result = await executor.ExecuteAsync(invocation, TestContext.CancellationToken);
@@ -110,9 +110,9 @@ public sealed class ToolGatewayTests
             Assert.Inconclusive($"Symbolic links are unavailable in this environment: {ex.Message}");
         }
 
-        var executor = new BuiltinFsToolExecutor();
+        var executor = new BuiltinFsToolExecutor(blobStore: new RecordingBlobStore());
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             CreateArguments(("path", "linked-memory/memory.md")));
 
         var result = await executor.ExecuteAsync(invocation, TestContext.CancellationToken);
@@ -123,32 +123,6 @@ public sealed class ToolGatewayTests
     }
 
     [TestMethod]
-    public async Task ExecuteAsync_ReadsUtf8FileWithinWorkspace()
-    {
-        var filePath = Path.Join(_workspaceRoot, "notes.txt");
-        await File.WriteAllTextAsync(
-            filePath,
-            "hello tools",
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-            TestContext.CancellationToken);
-        var executor = new BuiltinFsToolExecutor();
-        var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")));
-
-        var result = await executor.ExecuteAsync(invocation, TestContext.CancellationToken);
-
-        Assert.IsTrue(result.Success, result.Error);
-        using var output = JsonDocument.Parse(result.OutputJson!);
-        Assert.AreEqual(
-            "1| hello tools",
-            output.RootElement.GetProperty("content").GetString());
-        Assert.AreEqual(
-            "utf-8",
-            output.RootElement.GetProperty("encoding").GetString());
-    }
-
-    [TestMethod]
     public async Task ExecuteAsync_SameCallId_ReturnsCachedResultWithoutExecutingAgain()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -156,7 +130,7 @@ public sealed class ToolGatewayTests
         await SqliteSchema.EnsureCreatedAsync(connection, TestContext.CancellationToken);
         using var repository = new SqliteToolIntentRepository(connection);
         using var outbox = new SqliteEventOutbox(connection);
-        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileReadToolId);
+        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileAttachToolId);
         var validator = new JsonSchemaToolValidator();
         var registry = new BuiltinToolRegistry();
         using var gateway = new ToolGateway(
@@ -170,8 +144,8 @@ public sealed class ToolGatewayTests
             outbox);
         var permission = CreatePermission();
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")),
+            BuiltinToolRegistry.FileAttachToolId,
+            CreateArguments(("path", "notes.txt")),
             callId: "call-idempotent");
 
         var first = await gateway.ExecuteAsync(
@@ -204,7 +178,7 @@ public sealed class ToolGatewayTests
         await SqliteSchema.EnsureCreatedAsync(connection, TestContext.CancellationToken);
         using var repository = new SqliteToolIntentRepository(connection);
         using var outbox = new SqliteEventOutbox(connection);
-        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileReadToolId);
+        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileAttachToolId);
         var validator = new JsonSchemaToolValidator();
         var registry = new BuiltinToolRegistry();
         using var gateway = new ToolGateway(
@@ -223,8 +197,8 @@ public sealed class ToolGatewayTests
             PlanVersion = "3"
         };
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")),
+            BuiltinToolRegistry.FileAttachToolId,
+            CreateArguments(("path", "notes.txt")),
             callId: "call-work-lineage") with
         {
             PermissionContext = workPermission
@@ -253,7 +227,7 @@ public sealed class ToolGatewayTests
         await SqliteSchema.EnsureCreatedAsync(connection, TestContext.CancellationToken);
         using var repository = new SqliteToolIntentRepository(connection);
         using var outbox = new SqliteEventOutbox(connection);
-        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileReadToolId);
+        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileAttachToolId);
         var validator = new JsonSchemaToolValidator();
         var registry = new BuiltinToolRegistry();
         using var gateway = new ToolGateway(
@@ -266,8 +240,8 @@ public sealed class ToolGatewayTests
             repository,
             outbox);
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")),
+            BuiltinToolRegistry.FileAttachToolId,
+            CreateArguments(("path", "notes.txt")),
             callId: "call-work-fields") with
         {
             WorkStepId = "step-fields-1",
@@ -434,7 +408,7 @@ public sealed class ToolGatewayTests
         await SqliteSchema.EnsureCreatedAsync(connection, TestContext.CancellationToken);
         using var repository = new SqliteToolIntentRepository(connection);
         using var outbox = new SqliteEventOutbox(connection);
-        var executor = new LargeResultToolExecutor(BuiltinToolRegistry.FileReadToolId);
+        var executor = new LargeResultToolExecutor(BuiltinToolRegistry.FileAttachToolId);
         var blobStore = new RecordingBlobStore();
         var validator = new JsonSchemaToolValidator();
         var registry = new BuiltinToolRegistry();
@@ -450,8 +424,8 @@ public sealed class ToolGatewayTests
             resultBlobStore: blobStore,
             runtimeLimits: new RuntimeLimits(MaxInlineContentBytes: 32));
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "large.txt"), ("encoding", "utf-8")),
+            BuiltinToolRegistry.FileAttachToolId,
+            CreateArguments(("path", "large.txt")),
             callId: "call-large-result");
 
         var first = await gateway.ExecuteAsync(
@@ -490,7 +464,7 @@ public sealed class ToolGatewayTests
         using var outbox = new SqliteEventOutbox(connection);
         var validator = new JsonSchemaToolValidator();
         var registry = new BuiltinToolRegistry();
-        var executor = new FailingPrepareToolExecutor(BuiltinToolRegistry.FileReadToolId);
+        var executor = new FailingPrepareToolExecutor(BuiltinToolRegistry.FileAttachToolId);
         using var gateway = new ToolGateway(
             new ToolCatalogStore(registry, validator),
             validator,
@@ -501,8 +475,8 @@ public sealed class ToolGatewayTests
             repository,
             outbox);
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")),
+            BuiltinToolRegistry.FileAttachToolId,
+            CreateArguments(("path", "notes.txt")),
             callId: "call-prepare-failed");
 
         var result = await gateway.ExecuteAsync(
@@ -659,7 +633,7 @@ public sealed class ToolGatewayTests
         var authorization = new ToolAuthorizationService(
             repository,
             RuntimeToolPolicy.CreateRestricted(_workspaceRoot));
-        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileReadToolId);
+        var executor = new CountingToolExecutor(BuiltinToolRegistry.FileAttachToolId);
         using var gateway = new ToolGateway(
             new ToolCatalogStore(registry, validator),
             validator,
@@ -668,13 +642,13 @@ public sealed class ToolGatewayTests
             repository,
             outbox);
         var invocation = CreateChildInvocation(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             "call-revoked-before-send",
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")));
+            CreateArguments(("path", "notes.txt")));
         await SaveDelegatedGrantChainAsync(
             authorization,
             invocation,
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             ToolRiskLevel.SensitiveRead,
             allowDelete: false);
         Assert.AreEqual(
@@ -843,7 +817,7 @@ public sealed class ToolGatewayTests
         var catalogStore = new ToolCatalogStore(new BuiltinToolRegistry(), validator);
         var catalog = catalogStore.CaptureSnapshot();
         var executor = new RecoverableToolExecutor(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             ToolCallStatus.Succeeded);
         using var gateway = new ToolGateway(
             catalogStore,
@@ -855,8 +829,8 @@ public sealed class ToolGatewayTests
             repository,
             outbox);
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")),
+            BuiltinToolRegistry.FileAttachToolId,
+            CreateArguments(("path", "notes.txt")),
             "call-recovered");
         await SeedSentIntentAsync(repository, invocation, catalog.EffectiveVersion);
 
@@ -948,7 +922,7 @@ public sealed class ToolGatewayTests
         var catalogStore = new ToolCatalogStore(new BuiltinToolRegistry(), validator);
         var catalog = catalogStore.CaptureSnapshot();
         var executor = new RecoverableToolExecutor(
-            BuiltinToolRegistry.FileReadToolId,
+            BuiltinToolRegistry.FileAttachToolId,
             ToolCallStatus.Unknown);
         using var gateway = new ToolGateway(
             catalogStore,
@@ -960,8 +934,8 @@ public sealed class ToolGatewayTests
             repository,
             outbox);
         var invocation = CreateFileInvocation(
-            BuiltinToolRegistry.FileReadToolId,
-            CreateArguments(("path", "notes.txt"), ("encoding", "utf-8")),
+            BuiltinToolRegistry.FileAttachToolId,
+            CreateArguments(("path", "notes.txt")),
             "call-resend");
         await SeedSentIntentAsync(repository, invocation, catalog.EffectiveVersion);
 
@@ -1290,7 +1264,7 @@ public sealed class ToolGatewayTests
                 invocation.CallId,
                 invocation.ToolId,
                 true,
-                "{\"content\":\"\",\"encoding\":\"utf-8\",\"codePage\":65001,\"byteLength\":0,\"startLine\":1,\"endLine\":0,\"totalLines\":0,\"sha256\":\"\",\"hasBom\":false,\"lineEnding\":\"none\",\"endsWithNewline\":false,\"truncated\":false}"));
+                """{"fileName":"notes.txt","contentType":"text/plain","byteLength":0,"sha256":""}"""));
         }
     }
 
@@ -1456,7 +1430,7 @@ public sealed class ToolGatewayTests
                 invocation.CallId,
                 invocation.ToolId,
                 true,
-                $"{{\"content\":\"{new string('x', 128)}\",\"encoding\":\"utf-8\",\"codePage\":65001,\"byteLength\":128,\"startLine\":1,\"endLine\":1,\"totalLines\":1,\"sha256\":\"\",\"hasBom\":false,\"lineEnding\":\"none\",\"endsWithNewline\":false,\"truncated\":false}}"));
+                $"{{\"fileName\":\"{new string('x', 128)}\",\"contentType\":\"text/plain\",\"byteLength\":0,\"sha256\":\"\"}}"));
         }
     }
 
@@ -1549,6 +1523,6 @@ public sealed class ToolGatewayTests
                 invocation.CallId,
                 invocation.ToolId,
                 true,
-                "{\"content\":\"\",\"encoding\":\"utf-8\",\"codePage\":65001,\"byteLength\":0,\"startLine\":1,\"endLine\":0,\"totalLines\":0,\"sha256\":\"\",\"hasBom\":false,\"lineEnding\":\"none\",\"endsWithNewline\":false,\"truncated\":false}");
+                """{"fileName":"notes.txt","contentType":"text/plain","byteLength":0,"sha256":""}""");
     }
 }

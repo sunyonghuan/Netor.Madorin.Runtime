@@ -71,7 +71,7 @@ public sealed class ExpertOrchestrationRegressionTests
     [TestMethod]
     public async Task ChildToolLoop_CompactsForChildWindowAndKeepsTaskAndLastReceipt()
     {
-        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read", "Read notes", "{}");
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read", "Read notes", "{}");
         await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]));
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('x', 7000), TestContext.CancellationToken);
         fixture.Child.FileReadRounds = 3;
@@ -86,7 +86,9 @@ public sealed class ExpertOrchestrationRegressionTests
         Assert.IsTrue(fixture.Primary.Requests.All(request => request.AgentId == "session-compactor"));
         var receipt = children[^1].Messages[^1].Content.OfType<ToolResultContentBlock>().Single();
         Assert.AreEqual("read-3", receipt.CallId);
-        Assert.IsTrue(receipt.Success);
+        Assert.IsTrue(
+            receipt.Success,
+            string.Join(" ", receipt.Content.OfType<TextContentBlock>().Select(block => block.Text)));
         Assert.AreEqual(receipt.CallId, children[^1].Messages[^2].Content.OfType<ToolCallContentBlock>().Single().CallId);
     }
 
@@ -245,7 +247,7 @@ public sealed class ExpertOrchestrationRegressionTests
     public async Task Delegate_ChildExceedsLegacyRoundCap_StillCompletes(int toolRounds)
     {
         await using var fixture = await Fixture.CreateAsync(withTools: true, new ToolCatalogSnapshot(
-            "0", "0", [new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}")]));
+            "0", "0", [new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}")]));
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "notes", TestContext.CancellationToken);
         await fixture.GrantChildReadsAsync(TestContext.CancellationToken);
         await fixture.StartAsync();
@@ -266,7 +268,7 @@ public sealed class ExpertOrchestrationRegressionTests
     [TestMethod]
     public async Task Delegate_ChildToolFailureDoesNotFailTheWholeTask()
     {
-        var read = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        var read = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}");
         await using var fixture = await Fixture.CreateAsync(withTools: true, new ToolCatalogSnapshot("0", "0", [read]));
         await fixture.StartAsync();
         await fixture.GrantChildReadsAsync(TestContext.CancellationToken);
@@ -407,13 +409,13 @@ public sealed class ExpertOrchestrationRegressionTests
         await fixture.StartAsync();
         var job = fixture.Jobs.Create(new AgentJobCreateRequest(
             "unmatched", "inspect", CreateIfMissing: true, Temporary: true,
-            AllowedToolIds: ["mcli_fs_read", "mcli_fs_write", "mcli_memory_write", "mcli_agent_job_cancel"]),
+            AllowedToolIds: ["mcli_fs_attach", "mcli_memory_write", "mcli_agent_job_cancel"]),
             "r", "s", "primary");
         var wait = await fixture.Jobs.WaitAsync([job.JobId], 5_000, TestContext.CancellationToken);
         Assert.IsTrue(wait.AllSucceeded);
         var request = fixture.Primary.Requests.Single();
         Assert.AreNotEqual("primary", request.AgentId);
-        string[] expected = ["mcli_fs_read", "mcli_fs_write"];
+        string[] expected = ["mcli_fs_attach"];
         CollectionAssert.AreEquivalent(expected, request.Tools!.Select(tool => tool.ToolId).ToArray());
     }
 
@@ -423,9 +425,9 @@ public sealed class ExpertOrchestrationRegressionTests
         await using var fixture = await Fixture.CreateAsync(withTools: true);
         await fixture.StartAsync();
         var result = await fixture.RouteAsync("RouteDelegateAgentToolAsync", "mcli_delegate_agent",
-            """{"agentName":"unmatched","task":"inspect","createIfMissing":true,"temporary":true,"allowedToolIds":["mcli_fs_read","mcli_fs_write","mcli_memory_write","mcli_agent_job_cancel"]}""");
+            """{"agentName":"unmatched","task":"inspect","createIfMissing":true,"temporary":true,"allowedToolIds":["mcli_fs_attach","mcli_memory_write","mcli_agent_job_cancel"]}""");
         Assert.IsTrue(result.Success);
-        string[] expected = ["mcli_fs_read", "mcli_fs_write"];
+        string[] expected = ["mcli_fs_attach"];
         CollectionAssert.AreEquivalent(expected,
             fixture.Primary.Requests.Single().Tools!.Select(tool => tool.ToolId).ToArray());
     }
@@ -519,7 +521,7 @@ public sealed class ExpertOrchestrationRegressionTests
     [DataRow(100, 8_000)]
     public async Task ToolRoundTrips_CompactWithinOneRunAndPublishTheActualNextRequestEstimate(int threshold, int budget)
     {
-        var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}");
         await using var fixture = await Fixture.CreateAsync(withTools: true, initialCatalog: new ToolCatalogSnapshot("0", "0", [descriptor]));
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "document-fact:" + new string('d', 12_000));
         fixture.Primary.FileReadRounds = 5;
@@ -558,7 +560,7 @@ public sealed class ExpertOrchestrationRegressionTests
     [TestMethod]
     public async Task OversizedToolResult_WithUnavailableSummaryStopsBeforeTheNextModelRequest()
     {
-        var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        var descriptor = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}");
         await using var fixture = await Fixture.CreateAsync(withTools: true, initialCatalog: new ToolCatalogSnapshot("0", "0", [descriptor]));
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('d', 12_000));
         fixture.Primary.FileReadRounds = 1;
@@ -731,7 +733,7 @@ public sealed class ExpertOrchestrationRegressionTests
     [TestMethod]
     public async Task AutomaticSummary_OverBudgetFailureUsesSafeWindowAndRetriesOriginalFacts()
     {
-        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read", "Read notes", "{}");
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read", "Read notes", "{}");
         await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]));
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "receipt", TestContext.CancellationToken);
         fixture.Child.RetryableFailures = 3;
@@ -776,7 +778,7 @@ public sealed class ExpertOrchestrationRegressionTests
     [TestMethod]
     public async Task AutomaticSummary_TransientFailuresDeferThenResumeSameToolLoop()
     {
-        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}");
         await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]));
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('x', 8000), TestContext.CancellationToken);
         fixture.Child.RetryableFailures = 3;
@@ -803,7 +805,7 @@ public sealed class ExpertOrchestrationRegressionTests
     [DataRow(true)]
     public async Task AutomaticSummary_ToolLimitPreservesSuccessfulReceipts(bool explicitQuota)
     {
-        var tool = new ToolDescriptor(BuiltinToolRegistry.FileReadToolId, "mcli", "Read file", "Read notes", "{}");
+        var tool = new ToolDescriptor(BuiltinToolRegistry.FileAttachToolId, "mcli", "Read file", "Read notes", "{}");
         await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]),
             explicitQuota ? new RuntimeLimits(MaxToolResultBytesPerInvocation: 1) : null);
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), new string('x', 60_000), TestContext.CancellationToken);
@@ -851,7 +853,7 @@ public sealed class ExpertOrchestrationRegressionTests
                 fixture._intents = new SqliteToolIntentRepository(fixture._connection);
                 fixture._gateway = new ToolGateway(catalog, validator,
                     new ToolAuthorizationService(fixture._intents, RuntimeToolPolicy.CreateRestricted(fixture.Root)),
-                    [new BuiltinFsToolExecutor()], fixture._intents, fixture._outbox);
+                    [new ReadFileToolExecutor(fixture.Root)], fixture._intents, fixture._outbox);
             }
             fixture._store = new ConversationStore(fixture.Root, new ConversationStoreOptions
             {
@@ -887,7 +889,7 @@ public sealed class ExpertOrchestrationRegressionTests
         {
             var service = new ToolAuthorizationService(_intents!, RuntimeToolPolicy.CreateRestricted(Root));
             var grant = new ToolGrant("root", "r", Root, [Root], [], false, false, false, [], false, new NetworkPolicy(),
-                DateTimeOffset.UtcNow.AddHours(1), true, ["Reviewer"], AllowedToolIds: [BuiltinToolRegistry.FileReadToolId],
+                DateTimeOffset.UtcNow.AddHours(1), true, ["Reviewer"], AllowedToolIds: [BuiltinToolRegistry.FileAttachToolId],
                 MaximumRisk: ToolRiskLevel.SensitiveRead, AgentId: "primary");
             await service.SaveGrantAsync(grant, ct: ct);
             await service.SaveGrantAsync(grant with { GrantId = "child", AgentId = "Reviewer", ParentGrantId = "root", RootGrantId = "root",
@@ -1011,6 +1013,25 @@ public sealed class ExpertOrchestrationRegressionTests
         }
     }
 
+    private sealed class ReadFileToolExecutor(string root) : IToolExecutor
+    {
+        public bool CanExecute(string candidateToolId) =>
+            string.Equals(candidateToolId, BuiltinToolRegistry.FileAttachToolId, StringComparison.Ordinal);
+
+        public async Task<ToolResult> ExecuteAsync(
+            ToolInvocation invocation,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var document = JsonDocument.Parse(invocation.ArgumentsJson);
+            var path = document.RootElement.GetProperty("path").GetString()!;
+            var fullPath = Path.GetFullPath(Path.Combine(root, path));
+            var text = await File.ReadAllTextAsync(fullPath, ct).ConfigureAwait(false);
+            var outputJson = $"{{\"content\":\"{JsonEncodedText.Encode(text)}\",\"encoding\":\"utf-8\"}}";
+            return new ToolResult(invocation.CallId, invocation.ToolId, true, outputJson);
+        }
+    }
+
     private sealed class RecordingProvider(string id) : IRuntimeProviderAdapter
     {
         public string ProviderId => id;
@@ -1051,7 +1072,7 @@ public sealed class ExpertOrchestrationRegressionTests
             }
             if (request.AgentId != "session-compactor" && Requests.Count <= FileReadRounds)
             {
-                var tool = BuiltinToolRegistry.FileReadToolId;
+                var tool = BuiltinToolRegistry.FileAttachToolId;
                 yield return new ToolCallCompleteProviderEvent(request.InvocationId, $"read-{Requests.Count}", tool, tool,
                     """{"path":"notes.txt","encoding":"utf-8"}""");
                 yield return new InvocationCompletedProviderEvent(request.InvocationId, "tool_calls");

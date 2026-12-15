@@ -6,10 +6,10 @@ namespace Madorin.AI.Runtime.Provider.Tests;
 [TestClass]
 public sealed class TemporaryAgentFactoryTests
 {
-    private static readonly string[] ParentTools = ["mcli_fs_read", "mcli_fs_write", "mcli_fs_delete", "mcli_command", "mcli_fs_search"];
-    private static readonly string[] RequestedTools = ["mcli_fs_read", "mcli_fs_write", "mcli_fs_delete", "mcli_command", "mcli_fs_search"];
-    private static readonly string[] ReadOnlyTools = ["mcli_fs_read", "mcli_fs_attach", "mcli_fs_search", "mcli_fs_inspect", "mcli_fs_list"];
-    private static readonly string[] ActualTools = ["mcli_fs_read", "mcli_fs_write", "mcli_fs_delete", "mcli_fs_search"];
+    private static readonly string[] ParentTools = ["mcli_fs_attach", "mcli_memory_read", "mcli_command"];
+    private static readonly string[] RequestedTools = ["mcli_fs_attach", "mcli_memory_read", "mcli_command"];
+    private static readonly string[] ReadOnlyTools = ["mcli_fs_attach"];
+    private static readonly string[] ActualTools = ["mcli_fs_attach", "mcli_memory_read"];
     private static readonly string[] Capabilities = ["csharp.analysis"];
 
     [TestMethod]
@@ -34,20 +34,19 @@ public sealed class TemporaryAgentFactoryTests
         Assert.AreEqual("model", agent.ModelId);
         CollectionAssert.AreEquivalent(ActualTools, agent.AllowedToolIds);
         Assert.IsNotNull(agent.AllowedToolIds);
-        Assert.Contains("mcli_fs_write", agent.AllowedToolIds);
+        Assert.Contains("mcli_fs_attach", agent.AllowedToolIds);
         Assert.DoesNotContain("mcli_command", agent.AllowedToolIds);
-        StringAssert.Contains(agent.SystemPrompt, "File writes and deletes are allowed only");
         CollectionAssert.AreEquivalent(Capabilities, agent.Capabilities);
     }
 
     [TestMethod]
     public void Create_RejectsMemoryMutationAndSiblingJobControl()
     {
-        string[] requested = ["mcli_fs_read", "mcli_memory_write", "mcli_memory_append",
+        string[] requested = ["mcli_fs_attach", "mcli_memory_write", "mcli_memory_append",
             "mcli_memory_update", "mcli_memory_delete", "mcli_agent_job_cancel"];
         var parent = new AgentRef("planner", "1", "parent", AllowedToolIds: requested);
         var child = TemporaryAgentFactory.Create(parent, "reviewer", "read", null, requested);
-        string[] expected = ["mcli_fs_read"];
+        string[] expected = ["mcli_fs_attach"];
         CollectionAssert.AreEquivalent(expected, child.AllowedToolIds);
     }
 

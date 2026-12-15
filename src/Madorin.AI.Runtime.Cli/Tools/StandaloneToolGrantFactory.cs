@@ -78,11 +78,7 @@ internal sealed class StandaloneToolGrantFactory(TimeProvider? timeProvider = nu
         var allowedWriteRoots = expandWorkspaceRoots && scope.AllowedWriteRoots.Length > 0
             ? [normalizedWorkspace]
             : scope.AllowedWriteRoots;
-        var allowOverwrite = scope.AllowOverwrite
-            || isRunGrant && string.Equals(
-                descriptor.ToolId,
-                BuiltinToolRegistry.FileWriteToolId,
-                StringComparison.Ordinal);
+        var allowOverwrite = scope.AllowOverwrite;
         string[]? scriptKeys = null;
         string? skillCatalogVersion = null;
         if (string.Equals(descriptor.ToolId, SkillScriptAuthorization.ToolId, StringComparison.Ordinal)

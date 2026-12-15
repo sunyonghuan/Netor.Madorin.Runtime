@@ -723,9 +723,7 @@ public sealed class ToolConsentCoordinator
         {
             AllowedReadRoots = allowedReadRoots,
             AllowedWriteRoots = allowedWriteRoots,
-            AllowOverwrite = hostGrant.AllowOverwrite
-                || scope.AllowOverwrite
-                || (!pinToCall && IsRunFileWrite(descriptor.ToolId)),
+            AllowOverwrite = hostGrant.AllowOverwrite || scope.AllowOverwrite,
             AllowMove = hostGrant.AllowMove || scope.AllowMove,
             AllowDelete = hostGrant.AllowDelete || scope.AllowDelete,
             AllowedExecutables = allowedExecutables,
@@ -789,7 +787,7 @@ public sealed class ToolConsentCoordinator
             workspaceRoot,
             allowedReadRoots,
             allowedWriteRoots,
-            scope.AllowOverwrite || (!pinToCall && IsRunFileWrite(descriptor.ToolId)),
+            scope.AllowOverwrite,
             scope.AllowMove,
             scope.AllowDelete,
             scope.AllowedExecutables,
@@ -842,9 +840,6 @@ public sealed class ToolConsentCoordinator
 
     private static bool ExpandsToWorkspace(string toolId) =>
         toolId.StartsWith("mcli_fs_", StringComparison.Ordinal);
-
-    private static bool IsRunFileWrite(string toolId) =>
-        string.Equals(toolId, "mcli_fs_write", StringComparison.Ordinal);
 
     private static string ComputeHash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))

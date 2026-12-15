@@ -148,7 +148,7 @@ internal sealed class RuntimeExecutionCore(
         var conversationStore = _conversationStore;
         var executors = new List<IToolExecutor>
         {
-            new BuiltinFsToolExecutor(_memoryFiles.WorkspaceMutationLock, _resultBlobStore),
+            new BuiltinFsToolExecutor(_resultBlobStore),
             new BuiltinCommandToolExecutor(),
             new BuiltinMemoryToolExecutor(_memoryFiles),
             new BuiltinDelegateAgentToolExecutor(),

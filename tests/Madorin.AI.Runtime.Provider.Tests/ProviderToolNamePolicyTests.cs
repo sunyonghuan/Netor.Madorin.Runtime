@@ -20,9 +20,9 @@ public sealed class ProviderToolNamePolicyTests
             AssertProviderSafe(name);
         }
 
-        var fileRead = tools.Single(
-            static tool => tool.ToolId == BuiltinToolRegistry.FileReadToolId);
-        Assert.AreEqual("mcli_fs_read", ProviderToolNamePolicy.GetName(fileRead));
+        var fileAttach = tools.Single(
+            static tool => tool.ToolId == BuiltinToolRegistry.FileAttachToolId);
+        Assert.AreEqual("mcli_fs_attach", ProviderToolNamePolicy.GetName(fileAttach));
     }
 
     [TestMethod]
