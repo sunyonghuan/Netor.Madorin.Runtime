@@ -1,11 +1,11 @@
 using System.Text;
 using System.Text.Json;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
+namespace Madorin.AI.Runtime.Providers.Worker.Shared;
 
 /// <summary>
 /// 用 Utf8JsonReader 顺序扫描帧体，只提取 Worker 必需的字段，不构建对象树。
-/// request 对象以原始 JSON 片段保留，由请求构造器按需搬运。
+/// request 对象以原始 JSON 片段保留，由各 Provider 的请求构造器按需搬运。
 /// </summary>
 internal static class FrameReader
 {
@@ -65,8 +65,7 @@ internal static class FrameReader
 
         string? invocationId = null;
         string? generation = null;
-        string? apiKey = null;
-        string? baseUrl = null;
+        ConnectionSnapshot connection = default;
         string? modelId = null;
         var useNonStreamingResponse = false;
         List<(string ToolId, string? DisplayName)>? tools = null;
@@ -81,17 +80,15 @@ internal static class FrameReader
 
             if (reader.ValueTextEquals("invocationId"))
             {
-                reader.Read();
-                invocationId = reader.GetString();
+                invocationId = ReadNullableString(ref reader);
             }
             else if (reader.ValueTextEquals("generation"))
             {
-                reader.Read();
-                generation = reader.TokenType == JsonTokenType.String ? reader.GetString() : null;
+                generation = ReadNullableString(ref reader);
             }
             else if (reader.ValueTextEquals("connection"))
             {
-                (apiKey, baseUrl) = ReadConnection(ref reader);
+                connection = ReadConnection(ref reader);
             }
             else if (reader.ValueTextEquals("request"))
             {
@@ -103,10 +100,10 @@ internal static class FrameReader
                 {
                     if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("modelId"))
                     {
-                        reader.Read();
-                        modelId = reader.GetString();
+                        modelId = ReadNullableString(ref reader);
                     }
-                    else if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("useNonStreamingResponse"))
+                    else if (reader.TokenType == JsonTokenType.PropertyName
+                             && reader.ValueTextEquals("useNonStreamingResponse"))
                     {
                         reader.Read();
                         useNonStreamingResponse = reader.TokenType == JsonTokenType.True;
@@ -138,14 +135,62 @@ internal static class FrameReader
             invocationId,
             generation,
             ModelId: modelId,
-            ApiKey: apiKey,
-            BaseUrl: baseUrl ?? string.Empty,
+            ApiKey: connection.ApiKey,
+            BaseUrl: connection.BaseUrl ?? string.Empty,
             RequestJson: Encoding.UTF8.GetString(frame.Slice(requestStart, requestLength)),
-            Frame: frame.ToArray(),
             UseNonStreamingResponse: useNonStreamingResponse)
         {
+            ProviderId = connection.ProviderId ?? string.Empty,
+            Protocol = connection.Protocol ?? string.Empty,
+            AuthenticationHeader = connection.AuthenticationHeader,
+            AuthenticationScheme = connection.AuthenticationScheme,
+            ApiVersion = connection.ApiVersion,
+            ConfigurationVersion = connection.ConfigurationVersion,
+            UserAgent = connection.UserAgent,
+            ProbePath = connection.ProbePath,
+            MaxTools = connection.MaxTools,
             Tools = tools ?? []
         };
+    }
+
+    private static string? ReadNullableString(ref Utf8JsonReader reader)
+    {
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            return reader.GetString();
+        }
+
+        if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+        {
+            reader.Skip();
+        }
+
+        return null;
+    }
+
+    private static int? ReadNullableInt32(ref Utf8JsonReader reader)
+    {
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var value))
+        {
+            return value;
+        }
+
+        if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+        {
+            reader.Skip();
+        }
+
+        return null;
     }
 
     private static List<(string ToolId, string? DisplayName)> ReadTools(ref Utf8JsonReader reader)
@@ -160,6 +205,11 @@ internal static class FrameReader
         {
             if (reader.TokenType != JsonTokenType.StartObject)
             {
+                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                {
+                    reader.Skip();
+                }
+
                 continue;
             }
 
@@ -174,13 +224,11 @@ internal static class FrameReader
 
                 if (reader.ValueTextEquals("toolId"))
                 {
-                    reader.Read();
-                    toolId = reader.GetString() ?? string.Empty;
+                    toolId = ReadNullableString(ref reader) ?? string.Empty;
                 }
                 else if (reader.ValueTextEquals("displayName"))
                 {
-                    reader.Read();
-                    displayName = reader.GetString();
+                    displayName = ReadNullableString(ref reader);
                 }
                 else
                 {
@@ -194,27 +242,75 @@ internal static class FrameReader
         return tools;
     }
 
-    private static (string? ApiKey, string? BaseUrl) ReadConnection(ref Utf8JsonReader reader)
+    private static ConnectionSnapshot ReadConnection(ref Utf8JsonReader reader)
     {
         reader.Read();
         if (reader.TokenType != JsonTokenType.StartObject)
         {
-            return (null, null);
+            return default;
         }
 
+        string? providerId = null;
+        string? protocol = null;
         string? apiKey = null;
         string? baseUrl = null;
+        string? authenticationHeader = null;
+        string? authenticationScheme = null;
+        string? apiVersion = null;
+        string? configurationVersion = null;
+        string? userAgent = null;
+        string? probePath = null;
+        int? maxTools = null;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
-            if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("apiKey"))
+            if (reader.TokenType != JsonTokenType.PropertyName)
             {
-                reader.Read();
-                apiKey = reader.GetString();
+                continue;
             }
-            else if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("baseUrl"))
+
+            if (reader.ValueTextEquals("providerId"))
             {
-                reader.Read();
-                baseUrl = reader.GetString();
+                providerId = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("protocol"))
+            {
+                protocol = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("apiKey"))
+            {
+                apiKey = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("baseUrl"))
+            {
+                baseUrl = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("authenticationHeader"))
+            {
+                authenticationHeader = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("authenticationScheme"))
+            {
+                authenticationScheme = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("apiVersion"))
+            {
+                apiVersion = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("configurationVersion"))
+            {
+                configurationVersion = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("userAgent"))
+            {
+                userAgent = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("probePath"))
+            {
+                probePath = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("maxTools"))
+            {
+                maxTools = ReadNullableInt32(ref reader);
             }
             else
             {
@@ -222,8 +318,32 @@ internal static class FrameReader
             }
         }
 
-        return (apiKey, baseUrl);
+        return new ConnectionSnapshot(
+            providerId,
+            protocol,
+            apiKey,
+            baseUrl,
+            authenticationHeader,
+            authenticationScheme,
+            apiVersion,
+            configurationVersion,
+            userAgent,
+            probePath,
+            maxTools);
     }
+
+    private readonly record struct ConnectionSnapshot(
+        string? ProviderId,
+        string? Protocol,
+        string? ApiKey,
+        string? BaseUrl,
+        string? AuthenticationHeader,
+        string? AuthenticationScheme,
+        string? ApiVersion,
+        string? ConfigurationVersion,
+        string? UserAgent,
+        string? ProbePath,
+        int? MaxTools);
 
     /// <summary>读取 blob.chunk 帧：返回字节片段，失败时返回 error 文本。</summary>
     public static (byte[]? Data, bool EndOfBlob, string? Error) ReadBlobChunk(ReadOnlySpan<byte> frame)
@@ -263,8 +383,7 @@ internal static class FrameReader
             }
             else if (reader.ValueTextEquals("error"))
             {
-                reader.Read();
-                error = reader.TokenType == JsonTokenType.String ? reader.GetString() : null;
+                error = ReadNullableString(ref reader);
             }
             else
             {

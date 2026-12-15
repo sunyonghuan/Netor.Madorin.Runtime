@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Madorin.AI.Runtime.Providers.Worker.Shared;
 
 namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 

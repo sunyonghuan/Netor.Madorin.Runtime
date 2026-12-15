@@ -26,6 +26,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.Worker.Shared\*.cs" Link="WorkerShared\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.Abstractions\Madorin.AI.Runtime.Providers.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.WorkerHost\Madorin.AI.Runtime.Providers.WorkerHost.csproj" />
     <ProjectReference Include="..\..\src\Providers\Madorin.AI.Runtime.Providers.OpenAICompatible.Worker\Madorin.AI.Runtime.Providers.OpenAICompatible.Worker.csproj" />

@@ -6,7 +6,7 @@
 
 | Worker | 当前依赖 | 目标形态 | 协议归类 |
 | --- | --- | --- | --- |
-| OpenAI | WorkerHost + OpenAI（MAF/MEAI） | 零依赖 Lite | OpenAI Chat Completions |
+| OpenAI | WorkerHost + OpenAI（MAF/MEAI） | 零依赖 Lite | OpenAI Responses API |
 | OpenAI Compatible | WorkerHost + OpenAICompatible | 零依赖 Lite | OpenAI 兼容 |
 | Azure OpenAI | WorkerHost + AzureOpenAI | 零依赖 Lite | OpenAI 兼容 + Azure 头 |
 | Kimi | WorkerHost + Kimi（MEAI） | 零依赖 Lite | OpenAI 兼容（Moonshot） |
@@ -29,7 +29,7 @@ DeepSeek Worker 已完成转正，不在本批改写范围。
 | 第 3 批 | OpenAI | 当前为 Responses API，需确认 Responses 搬运范围与 Chat Completions 边界 | 高 |
 | 第 4 批 | Anthropic | 原生 Messages API，需单独核对字段与 thinking/tool_use 事件 | 高 |
 
-每批先核对目标 Provider 的官方请求/响应字段、模型 ID 与能力声明，再开始搬运；不沿用旧目录或旧模型名。
+每批先核对目标 Provider 的官方请求/响应字段、模型 ID 与能力声明，再开始搬运；不沿用旧目录或旧模型名。P1 的源码/测试基线见 [P1 公共最小件与协议核对](../执行/02-P1-共享最小件与协议核对.md)。
 
 ## 3. 公共复用件评估
 
@@ -43,6 +43,8 @@ DeepSeek Worker 已完成转正，不在本批改写范围。
 - Gemini 实际走 OpenAI 兼容层 + Gemini 模型目录，仍需核对目标端点、附件与 usage 字段。
 - Ollama 本机已安装但服务 11434 未监听且无配置条目；本地服务与真实测试端点待确认。
 - Azure OpenAI、Gemini、GLM、Ollama 当前缺少真实测试配置/凭据。
+
+P1 已定稿：OpenAI Worker 只搬运 Responses API，Chat Completions 渠道归 OpenAI Compatible；Gemini 保持 OpenAI 兼容层 + `/models` 目录。其余环境、凭据与真实端点事项保留为 P6 前置验证项。
 
 ## 5. 风险控制
 

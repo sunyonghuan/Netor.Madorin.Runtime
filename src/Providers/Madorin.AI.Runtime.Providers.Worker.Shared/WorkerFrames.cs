@@ -1,26 +1,29 @@
 using System.Buffers.Binary;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
+namespace Madorin.AI.Runtime.Providers.Worker.Shared;
 
 /// <summary>帧类型判别值，与宿主 ProviderWorkerFrames 的 type 字段保持一致。</summary>
 internal static class FrameTypes
 {
     public const string Hello = "hello";
     public const string HelloOk = "hello.ok";
+    public const string HelloRejected = "hello.rejected";
     public const string Invoke = "invoke";
     public const string Event = "event";
     public const string Cancel = "cancel";
     public const string Ping = "ping";
     public const string Pong = "pong";
     public const string Shutdown = "shutdown";
+    public const string Error = "error";
     public const string BlobRead = "blob.read";
     public const string BlobWrite = "blob.write";
     public const string BlobChunk = "blob.chunk";
+    public const string BlobWriteAck = "blob.write.ack";
 }
 
 /// <summary>
-/// 从 invoke 帧中提取出的调用上下文。只搬运 Worker 必需的字段，
-/// 请求体其余部分在 <see cref="RequestJson"/> 中原样保留，不做完整反序列化。
+/// 从 invoke 帧中提取出的调用上下文。请求体其余部分在 <see cref="RequestJson"/> 中原样保留，
+/// 不做完整反序列化；仅解析 Worker 必需的连接与请求字段。
 /// </summary>
 internal sealed record InvokeContext(
     string InvocationId,
@@ -29,19 +32,36 @@ internal sealed record InvokeContext(
     string? ApiKey,
     string BaseUrl,
     string RequestJson,
-    byte[] Frame,
     bool UseNonStreamingResponse)
 {
+    public string ProviderId { get; init; } = string.Empty;
+
+    public string Protocol { get; init; } = string.Empty;
+
+    public string? AuthenticationHeader { get; init; }
+
+    public string? AuthenticationScheme { get; init; }
+
+    public string? ApiVersion { get; init; }
+
+    public string? ConfigurationVersion { get; init; }
+
+    public string? UserAgent { get; init; }
+
+    public string? ProbePath { get; init; }
+
+    public int? MaxTools { get; init; }
+
     /// <summary>工具 ID 与展示名的映射，用于把模型返回的函数名还原为 Runtime 工具 ID。</summary>
     public IReadOnlyList<(string ToolId, string? DisplayName)> Tools { get; init; } = [];
 }
 
-/// <summary>长度前缀（大端 uint32）JSON 帧的读写，帧体在分块缓冲区之间复用。</summary>
+/// <summary>长度前缀（大端 uint32）JSON 帧的读写。</summary>
 internal static class FrameCodec
 {
     public const int MaximumFrameLength = 16 * 1024 * 1024;
 
-    /// <summary>读取一帧。返回的缓冲区归调用方所有，用完需归还到池。</summary>
+    /// <summary>读取一帧。返回的缓冲区归调用方所有。</summary>
     public static async Task<(byte[] Buffer, int Length)?> ReadAsync(
         Stream stream,
         CancellationToken ct)
@@ -78,7 +98,7 @@ internal static class FrameCodec
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    /// <summary>阻塞读取下一帧，直到读到指定类型或流结束；其他类型（如 cancel）被消费并忽略。</summary>
+    /// <summary>读取下一帧，直到读到指定类型或流结束；其他类型被消费并忽略。</summary>
     public static async Task<(byte[] Buffer, int Length)?> ReadOfTypeAsync(
         Stream stream,
         string frameType,

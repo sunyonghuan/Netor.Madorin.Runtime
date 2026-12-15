@@ -24,4 +24,8 @@
     <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Madorin.AI.Runtime.Providers.Worker.Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>

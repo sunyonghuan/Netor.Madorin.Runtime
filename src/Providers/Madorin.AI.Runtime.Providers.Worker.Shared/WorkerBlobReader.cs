@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.Json;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
+namespace Madorin.AI.Runtime.Providers.Worker.Shared;
 
 /// <summary>
 /// 通过 blob.read 帧向宿主请求附件字节，按 128 KiB 分片读取并拼成 data URI。

@@ -1,6 +1,6 @@
 # Worker 零依赖重构专项
 
-> 文档状态：P0 已完成 · 总进度：0 / 9（Worker 个数口径）
+> 文档状态：P0、P1 已完成 · 总进度：0 / 9（Worker 个数口径）
 >
 > 依据：[16-Provider-Lite-Worker改写经验](../开发文档/16-Provider-Lite-Worker改写经验.md)
 >
@@ -20,7 +20,8 @@
 - DeepSeek Worker 已转正为正式 Worker，产物名 `madorin-provider-deepseek`，零项目引用。
 - 其余 9 个 Worker 仍引用 `Providers.WorkerHost` 与各自 Provider 库。
 - P0 已完成：9 个 Worker 依赖、slug/manifest、配置来源、待决项与改动边界已落盘，见 [P0 现状盘点与范围冻结](./执行/01-P0-现状盘点与范围冻结.md)。
-- 尚未开始实际改写，下一步进入 P1（公共最小件与协议核对）。
+- P1 已完成：共享最小件已抽取并接入 DeepSeek，协议基线与一致性/失败用例已落盘，见 [P1 公共最小件与协议核对](./执行/02-P1-共享最小件与协议核对.md)。
+- 下一步进入 P2：改写 OpenAI Compatible、Ollama、GLM 三个 Worker。
 
 ## 3. 不可变约束
 

@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
+namespace Madorin.AI.Runtime.Providers.Worker.Shared;
 
 /// <summary>
 /// 直接写出宿主可识别的 event 帧 JSON，不经过事件对象再序列化。
@@ -10,6 +10,9 @@ namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 /// </summary>
 internal static class EventWriter
 {
+    // 宿主 ProviderUsageAccuracy.Exact 的枚举值；宿主源生成上下文按数值序列化枚举。
+    private const int ExactUsageAccuracy = 2;
+
     private static readonly JsonWriterOptions Options = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
@@ -20,6 +23,12 @@ internal static class EventWriter
 
     public static byte[] Reasoning(string invocationId, string? generation, string delta) =>
         Delta("reasoning_delta", "delta", invocationId, generation, delta);
+
+    public static byte[] ReasoningCompleted(string invocationId, string? generation) =>
+        Write(invocationId, generation, static (writer, _) =>
+        {
+            writer.WriteString("type", "reasoning_completed");
+        }, 0);
 
     public static byte[] ToolCallDelta(string invocationId, string? generation, string callId, string name, string argumentsDelta) =>
         Write(invocationId, generation, static (writer, state) =>
@@ -69,7 +78,25 @@ internal static class EventWriter
             {
                 writer.WriteNullValue();
             }
+
+            writer.WriteNumber("accuracy", ExactUsageAccuracy);
         }, (InputTokens: inputTokens, OutputTokens: outputTokens));
+
+    public static byte[] AttachmentCompleted(
+        string invocationId,
+        string? generation,
+        ReadOnlySpan<byte> blobJson,
+        string? fileName) =>
+        Write(invocationId, generation, static (writer, state) =>
+        {
+            writer.WriteString("type", "attachment_completed");
+            writer.WritePropertyName("blob");
+            writer.WriteRawValue(state.BlobJson, skipInputValidation: true);
+            if (state.FileName is not null)
+            {
+                writer.WriteString("fileName", state.FileName);
+            }
+        }, (BlobJson: blobJson.ToArray(), FileName: fileName));
 
     public static byte[] Completed(string invocationId, string? generation, string finishReason) =>
         Write(invocationId, generation, static (writer, reason) =>
@@ -78,7 +105,12 @@ internal static class EventWriter
             writer.WriteString("finishReason", reason);
         }, finishReason);
 
-    public static byte[] Failed(string invocationId, string? generation, int statusCode, string? reasonPhrase)
+    public static byte[] Failed(
+        string invocationId,
+        string? generation,
+        int statusCode,
+        string? reasonPhrase,
+        string providerDisplayName = "Provider")
     {
         var code = statusCode switch
         {
@@ -86,8 +118,36 @@ internal static class EventWriter
             429 => "ProviderRateLimited",
             _ => "ProviderRequestFailed"
         };
+        var category = statusCode switch
+        {
+            401 or 403 => "authentication",
+            429 => "rate_limit",
+            _ => "provider"
+        };
         var retryable = statusCode is 408 or 409 or 429 or >= 500;
-        var message = $"DeepSeek returned {statusCode} {reasonPhrase}".Trim();
+        var message = $"{providerDisplayName} returned {statusCode} {reasonPhrase}".Trim();
+        var diagnosticId = Guid.NewGuid().ToString("N");
+        return Write(invocationId, generation, static (writer, state) =>
+        {
+            writer.WriteString("type", "invocation_failed");
+            writer.WriteStartObject("error");
+            writer.WriteString("code", state.Code);
+            writer.WriteString("category", state.Category);
+            writer.WriteString("message", state.Message);
+            writer.WriteBoolean("isRetryable", state.Retryable);
+            writer.WriteString("diagnosticId", state.DiagnosticId);
+            writer.WriteEndObject();
+        }, (Code: code, Category: category, Message: message, Retryable: retryable, DiagnosticId: diagnosticId));
+    }
+
+    public static byte[] FailedWithMessage(
+        string invocationId,
+        string? generation,
+        string code,
+        string message,
+        bool retryable = false)
+    {
+        var diagnosticId = Guid.NewGuid().ToString("N");
         return Write(invocationId, generation, static (writer, state) =>
         {
             writer.WriteString("type", "invocation_failed");
@@ -95,9 +155,10 @@ internal static class EventWriter
             writer.WriteString("code", state.Code);
             writer.WriteString("category", "provider");
             writer.WriteString("message", state.Message);
-            writer.WriteBoolean("retryable", state.Retryable);
+            writer.WriteBoolean("isRetryable", state.Retryable);
+            writer.WriteString("diagnosticId", state.DiagnosticId);
             writer.WriteEndObject();
-        }, (Code: code, Message: message, Retryable: retryable));
+        }, (Code: code, Message: message, Retryable: retryable, DiagnosticId: diagnosticId));
     }
 
     private static byte[] Delta(string type, string propertyName, string invocationId, string? generation, string delta) =>

@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using Madorin.AI.Runtime.Providers.Worker.Shared;
 
 namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 
@@ -46,7 +47,7 @@ internal sealed class DeepSeekClient : IDisposable
 
         if (response is null)
         {
-            yield return EventWriter.Failed(context.InvocationId, context.Generation, 0, sendFailure);
+            yield return EventWriter.Failed(context.InvocationId, context.Generation, 0, sendFailure, "DeepSeek");
             yield break;
         }
 
@@ -58,7 +59,8 @@ internal sealed class DeepSeekClient : IDisposable
                     context.InvocationId,
                     context.Generation,
                     (int)response.StatusCode,
-                    response.ReasonPhrase);
+                    response.ReasonPhrase,
+                    "DeepSeek");
                 yield break;
             }
 
@@ -225,7 +227,7 @@ internal sealed class DeepSeekClient : IDisposable
 
         if (response is null)
         {
-            yield return EventWriter.Failed(context.InvocationId, context.Generation, 0, sendFailure);
+            yield return EventWriter.Failed(context.InvocationId, context.Generation, 0, sendFailure, "DeepSeek");
             yield break;
         }
 
@@ -234,7 +236,7 @@ internal sealed class DeepSeekClient : IDisposable
             if (!response.IsSuccessStatusCode)
             {
                 yield return EventWriter.Failed(
-                    context.InvocationId, context.Generation, (int)response.StatusCode, response.ReasonPhrase);
+                    context.InvocationId, context.Generation, (int)response.StatusCode, response.ReasonPhrase, "DeepSeek");
                 yield break;
             }
 

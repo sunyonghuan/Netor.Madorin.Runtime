@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Madorin.AI.Runtime.Providers.Worker.Shared;
 
 namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 
@@ -100,7 +101,7 @@ internal static class Program
             context = FrameReader.ReadInvoke(frame.Span);
             if (context is null)
             {
-                await WriteAsync(stdout, EventWriter.Failed("unknown", null, 400, "Malformed invoke frame."), ct).ConfigureAwait(false);
+                await WriteAsync(stdout, EventWriter.Failed("unknown", null, 400, "Malformed invoke frame.", "DeepSeek"), ct).ConfigureAwait(false);
                 return;
             }
 
@@ -117,7 +118,7 @@ internal static class Program
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or IOException or NotSupportedException)
         {
-            await WriteAsync(stdout, EventWriter.Failed("unknown", null, 400, "Malformed invoke frame."), ct).ConfigureAwait(false);
+            await WriteAsync(stdout, EventWriter.Failed("unknown", null, 400, "Malformed invoke frame.", "DeepSeek"), ct).ConfigureAwait(false);
             return;
         }
 
@@ -136,7 +137,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            await WriteAsync(stdout, EventWriter.Failed(context.InvocationId, context.Generation, 0, ex.Message), CancellationToken.None)
+            await WriteAsync(stdout, EventWriter.Failed(context.InvocationId, context.Generation, 0, ex.Message, "DeepSeek"), CancellationToken.None)
                 .ConfigureAwait(false);
         }
     }

@@ -45,6 +45,9 @@ public sealed class DeepSeekWorkerProcessTests
         Assert.IsFalse(events.OfType<InvocationFailedProviderEvent>().Any(), Describe(events));
         Assert.IsTrue(events.OfType<TextDeltaProviderEvent>().Any(), Describe(events));
         Assert.AreEqual("stop", events.OfType<InvocationCompletedProviderEvent>().Single().FinishReason);
+        var usage = Assert.ContainsSingle(events.OfType<UsageUpdatedProviderEvent>());
+        Assert.AreEqual(5, usage.InputTokens);
+        Assert.AreEqual(2, usage.OutputTokens);
     }
 
     private static string Describe(IReadOnlyList<RuntimeProviderEvent> events) =>
@@ -85,6 +88,9 @@ public sealed class DeepSeekWorkerProcessTests
         Assert.IsFalse(events.OfType<InvocationFailedProviderEvent>().Any(), Describe(events));
         Assert.AreEqual("OK", string.Concat(events.OfType<TextDeltaProviderEvent>().Select(static item => item.Delta)));
         Assert.AreEqual("stop", events.OfType<InvocationCompletedProviderEvent>().Single().FinishReason);
+        var usage = Assert.ContainsSingle(events.OfType<UsageUpdatedProviderEvent>());
+        Assert.AreEqual(3, usage.InputTokens);
+        Assert.AreEqual(1, usage.OutputTokens);
         var body = JsonDocument.Parse(Assert.ContainsSingle(server.Requests).Body);
         Assert.IsFalse(body.RootElement.GetProperty("stream").GetBoolean());
     }
@@ -183,6 +189,11 @@ public sealed class DeepSeekWorkerProcessTests
         Assert.AreEqual("tool-space", declaredTools[0].GetProperty("function").GetProperty("name").GetString());
         Assert.AreEqual("cancel_job", declaredTools[1].GetProperty("function").GetProperty("name").GetString());
 
+        var delta = Assert.ContainsSingle(events.OfType<ToolCallDeltaProviderEvent>());
+        Assert.AreEqual("call-space", delta.CallId);
+        Assert.AreEqual("tool-space", delta.Name);
+        Assert.AreEqual("""{"city":"Shanghai"}""", delta.ArgumentsDelta);
+
         var completed = Assert.ContainsSingle(events.OfType<ToolCallCompleteProviderEvent>());
         Assert.AreEqual("call-space", completed.CallId);
         Assert.AreEqual("tool-space", completed.ToolId);
@@ -274,5 +285,85 @@ public sealed class DeepSeekWorkerProcessTests
         var function = toolCall.GetProperty("function");
         Assert.AreEqual(JsonValueKind.String, function.GetProperty("arguments").ValueKind);
         Assert.AreEqual("read_file", function.GetProperty("name").GetString());
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Supervisor_MapsStreamingReasoningTextAndUsage()
+    {
+        const string payload =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think\"},\"finish_reason\":null}]}\n\n" +
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n" +
+            "data: [DONE]\n\n";
+        await using var server = await FakeProviderServer.StartAsync(
+            _ => FakeProviderResponse.EventStream(new FakeProviderChunk(payload)),
+            TestContext.CancellationToken);
+        await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
+        var adapter = supervisor.CreateAdapter(
+            "DeepSeek",
+            new ProviderConnectionConfig(
+                ProviderId: "deepseek",
+                Protocol: "DeepSeek",
+                BaseUrl: server.BaseAddress.AbsoluteUri.TrimEnd('/'),
+                ApiKey: "test-key"));
+
+        var events = new List<RuntimeProviderEvent>();
+        await foreach (var providerEvent in adapter.CompleteStreamingAsync(
+                           new RuntimeProviderRequest(
+                               "inv-reasoning-stream",
+                               "agent-process",
+                               "deepseek",
+                               "deepseek-v4-pro",
+                               [new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("hello")])],
+                               CancellationToken: TestContext.CancellationToken),
+                           TestContext.CancellationToken))
+        {
+            events.Add(providerEvent);
+        }
+
+        Assert.IsFalse(events.OfType<InvocationFailedProviderEvent>().Any(), Describe(events));
+        Assert.AreEqual("think", Assert.ContainsSingle(events.OfType<ReasoningDeltaProviderEvent>()).Delta);
+        Assert.AreEqual("OK", Assert.ContainsSingle(events.OfType<TextDeltaProviderEvent>()).Delta);
+        var usage = Assert.ContainsSingle(events.OfType<UsageUpdatedProviderEvent>());
+        Assert.AreEqual(4, usage.InputTokens);
+        Assert.AreEqual(2, usage.OutputTokens);
+        Assert.AreEqual("stop", Assert.ContainsSingle(events.OfType<InvocationCompletedProviderEvent>()).FinishReason);
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Supervisor_MapsProviderFailureWithoutLeakingResponseBody()
+    {
+        await using var server = await FakeProviderServer.StartAsync(
+            _ => FakeProviderResponse.Error(429, """{"error":{"message":"secret-upstream-body"}}"""),
+            TestContext.CancellationToken);
+        await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
+        var adapter = supervisor.CreateAdapter(
+            "DeepSeek",
+            new ProviderConnectionConfig(
+                ProviderId: "deepseek",
+                Protocol: "DeepSeek",
+                BaseUrl: server.BaseAddress.AbsoluteUri.TrimEnd('/'),
+                ApiKey: "test-key"));
+
+        var events = await ProviderAdapterTestFactory.CollectAsync(
+            adapter,
+            new RuntimeProviderRequest(
+                "inv-failure",
+                "agent-process",
+                "deepseek",
+                "deepseek-v4-pro",
+                [new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("hello")])],
+                CancellationToken: TestContext.CancellationToken),
+            TestContext.CancellationToken);
+
+        var failure = Assert.ContainsSingle(events.OfType<InvocationFailedProviderEvent>());
+        Assert.AreEqual(RuntimeErrorCodes.ProviderRateLimited, failure.Error.Code);
+        Assert.AreEqual("rate_limit", failure.Error.Category);
+        Assert.IsTrue(failure.Error.IsRetryable);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(failure.Error.DiagnosticId));
+        Assert.Contains("DeepSeek returned 429", failure.Error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-upstream-body", failure.Error.Message, StringComparison.Ordinal);
+        Assert.IsEmpty(events.OfType<InvocationCompletedProviderEvent>());
     }
 }
