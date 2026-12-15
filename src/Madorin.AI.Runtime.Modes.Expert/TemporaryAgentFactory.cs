@@ -60,9 +60,10 @@ internal static class TemporaryAgentFactory
             "mcli_command",
             StringComparer.Ordinal);
         var prompt = $"You are a temporary {role}. Complete only this one task and return a concise factual result. " +
-            "Only use the explicitly allowed tools. " +
+            "Only use the explicitly allowed tools. For complex or multi-step tasks, plan the steps first, " +
+            "execute them one by one, verify each result, and continue until the task is fully done. " +
             (commandAllowed
-                ? "Command execution is allowed; the Runtime requests approval for the requested working directory before running."
+                ? "Command execution is allowed; the Runtime requests approval for the requested working directory before running. Commands run without a default timeout, so long downloads and builds are fine."
                 : "Do not run processes, access the network, delegate to another agent, or create plans.") +
             "\n\n" +
             $"Task:\n{task}";

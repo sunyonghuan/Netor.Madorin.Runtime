@@ -108,7 +108,6 @@ public sealed class BuiltinCommandLifecycleTests
         foreach (var arguments in new[]
                  {
                      """{"script":"echo ok","timeoutMs":999}""",
-                     """{"script":"echo ok","timeoutMs":300001}""",
                      """{"script":"echo ok","timeoutMs":"1000"}"""
                  })
         {
@@ -123,11 +122,11 @@ public sealed class BuiltinCommandLifecycleTests
     {
         var descriptor = new BuiltinToolRegistry().GetTools()
             .Single(tool => tool.ToolId == BuiltinToolRegistry.CommandToolId);
-        Assert.AreEqual(300, descriptor.TimeoutSeconds);
+        Assert.AreEqual(0, descriptor.TimeoutSeconds);
         using var schema = JsonDocument.Parse(descriptor.InputSchemaJson);
         var timeout = schema.RootElement.GetProperty("properties").GetProperty("timeoutMs");
         Assert.AreEqual(1000, timeout.GetProperty("minimum").GetInt32());
-        Assert.AreEqual(300000, timeout.GetProperty("maximum").GetInt32());
+        Assert.IsFalse(timeout.TryGetProperty("maximum", out _));
     }
 
     [TestMethod]

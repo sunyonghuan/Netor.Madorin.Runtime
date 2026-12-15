@@ -180,7 +180,10 @@ public sealed class ToolGateway(
             TimeoutMilliseconds = checked(descriptor.TimeoutSeconds * 1000)
         };
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutSource.CancelAfter(TimeSpan.FromSeconds(descriptor.TimeoutSeconds));
+        timeoutSource.CancelAfter(
+            descriptor.TimeoutSeconds > 0
+                ? TimeSpan.FromSeconds(descriptor.TimeoutSeconds)
+                : Timeout.InfiniteTimeSpan);
 
         IPreparedToolExecution prepared;
         try

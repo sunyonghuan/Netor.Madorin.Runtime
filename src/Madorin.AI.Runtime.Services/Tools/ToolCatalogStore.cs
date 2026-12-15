@@ -199,7 +199,7 @@ public sealed partial class ToolCatalogStore : IToolCatalogStore
 
     private void ValidateDescriptor(ToolDescriptor descriptor)
     {
-        if (descriptor.TimeoutSeconds is < 1 or > 3600)
+        if (descriptor.TimeoutSeconds is < 0 or > 3600)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(descriptor),
