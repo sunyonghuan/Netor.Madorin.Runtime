@@ -54,6 +54,9 @@ internal sealed record InvokeContext(
 
     /// <summary>工具 ID 与展示名的映射，用于把模型返回的函数名还原为 Runtime 工具 ID。</summary>
     public IReadOnlyList<(string ToolId, string? DisplayName)> Tools { get; init; } = [];
+
+    /// <summary>宿主允许本次调用缓冲的输出附件上限，Worker 在落盘前同样执行配额保护。</summary>
+    public int MaximumBufferedBlobBytes { get; init; } = 64 * 1024 * 1024;
 }
 
 /// <summary>长度前缀（大端 uint32）JSON 帧的读写。</summary>

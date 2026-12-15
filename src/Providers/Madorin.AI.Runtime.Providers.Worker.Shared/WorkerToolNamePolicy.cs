@@ -32,6 +32,37 @@ internal static class ToolNamePolicy
         return EncodeToolId(toolId);
     }
 
+    /// <summary>历史工具调用优先沿用当前目录映射，否则按已存名称短名化或回退编码 ToolId。</summary>
+    public static string GetHistoryName(
+        IReadOnlyList<(string ToolId, string? DisplayName)> tools,
+        string toolId,
+        string storedName)
+    {
+        foreach (var tool in tools)
+        {
+            if (string.Equals(tool.ToolId, toolId, StringComparison.Ordinal))
+            {
+                return GetName(tool.ToolId, tool.DisplayName);
+            }
+        }
+
+        if (IsProviderSafe(storedName))
+        {
+            return storedName;
+        }
+
+        if (IsCallNameStyle(storedName))
+        {
+            var sanitized = SanitizeForProvider(storedName);
+            if (IsProviderSafe(sanitized))
+            {
+                return sanitized;
+            }
+        }
+
+        return EncodeToolId(toolId);
+    }
+
     /// <summary>按模型返回的函数名还原工具 ID；兼容直接暴露 DisplayName 的历史记录。</summary>
     public static string ResolveToolId(IReadOnlyList<(string ToolId, string? DisplayName)> tools, string providerName)
     {

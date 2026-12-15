@@ -1,12 +1,14 @@
 # Worker 零依赖重构执行总览
 
-> 文档状态：P0、P1 已完成；P2 待执行 · 总进度：0 / 9（Worker 个数口径）
+> 文档状态：P0、P1 已完成；P2 源码改写与离线测试完成（真实测试待 P6） · 总进度：0 / 9（验收口径；源码改写 3 / 9）
 >
 > 依据：[策划](../策划/README.md) 与 [16-Provider-Lite-Worker改写经验](../../开发文档/16-Provider-Lite-Worker改写经验.md)
 >
 > P0 记录：[01-P0-现状盘点与范围冻结](./01-P0-现状盘点与范围冻结.md)
 >
 > P1 记录：[02-P1-共享最小件与协议核对](./02-P1-共享最小件与协议核对.md)
+>
+> P2 记录：[03-P2-第 1 批 OpenAI 兼容 Worker](./03-P2-第1批OpenAI兼容Worker.md)
 
 ## 1. 阶段与依赖
 
@@ -14,7 +16,7 @@
 | --- | --- | --- | ---: | --- |
 | P0 | [01-P0-现状盘点与范围冻结](./01-P0-现状盘点与范围冻结.md) | 本专项实施授权 | 改写清单、现状差距、目录边界、待决项 | 已完成 |
 | P1 | [02-P1-共享最小件与协议核对](./02-P1-共享最小件与协议核对.md) | P0 完成 | 帧协议/事件写入/BlobReader 复用件，各 Provider 协议核对表，一致性与失败用例 | 已完成 |
-| P2 | [02-第 1 批 OpenAI 兼容 Worker](./00-执行计划.md#p2) | P1 完成 | OpenAI Compatible、Ollama、GLM 零依赖 Worker | `0 / 3`，待执行 |
+| P2 | [03-P2-第 1 批 OpenAI 兼容 Worker](./03-P2-第1批OpenAI兼容Worker.md) | P1 完成 | OpenAI Compatible、Ollama、GLM 零依赖 Worker | `3 / 3` 源码完成；真实测试待 P6 |
 | P3 | [03-第 2 批专用兼容 Worker](./00-执行计划.md#p3) | P2 完成 | Kimi、Aliyun、Azure OpenAI、Gemini 零依赖 Worker | `0 / 4`，待执行 |
 | P4 | [04-第 3 批 OpenAI Worker](./00-执行计划.md#p4) | P3 完成 | OpenAI 零依赖 Worker | `0 / 1`，待执行 |
 | P5 | [05-第 4 批原生协议 Worker](./00-执行计划.md#p5) | P4 完成 | Anthropic 零依赖 Worker | `0 / 1`，待执行 |

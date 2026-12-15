@@ -1,58 +1,17 @@
-using Madorin.AI.Runtime.Providers.Abstractions;
-using Madorin.AI.Runtime.Providers.OpenAICompatible;
-using Madorin.AI.Runtime.Providers.WorkerHost;
+using Madorin.AI.Runtime.Providers.Worker.Shared;
 
-const string Protocol = "OpenAI Compatible";
-const string Slug = "openai-compatible";
+namespace Madorin.AI.Runtime.Providers.OpenAICompatible.Worker;
 
-var slug = Slug;
-for (var i = 0; i < args.Length - 1; i++)
+internal static class Program
 {
-    if (args[i] == "--slug")
-    {
-        slug = args[i + 1];
-        break;
-    }
-}
+    private static readonly ChatCompletionsProfile Profile = new(
+        Slug: "openai-compatible",
+        Protocol: "OpenAI Compatible",
+        DisplayName: "OpenAI Compatible",
+        DefaultBaseUrl: "https://api.openai.com/v1",
+        RequireApiKey: true,
+        IncludeUsageInStream: true);
 
-if (!string.Equals(slug, Slug, StringComparison.Ordinal))
-{
-    Console.Error.WriteLine($"slug '{slug}' is not '{Slug}'.");
-    return 1;
-}
-
-var streams = ProviderWorkerStreams.Bind();
-return await ProviderWorkerHost.RunWithBlobResolverAsync(
-    Protocol,
-    Slug,
-    BuildAdapter,
-    streams.Stdin,
-    streams.Stdout,
-    streams.Stderr);
-
-static IRuntimeProviderAdapter BuildAdapter(ProviderConnectionConfig config, IProviderBlobResolver blobResolver)
-{
-    ArgumentNullException.ThrowIfNull(config);
-    var baseUrl = string.IsNullOrWhiteSpace(config.BaseUrl)
-        ? "https://api.openai.com/v1"
-        : config.BaseUrl.Trim();
-    var options = new OpenAICompatibleProviderOptions(
-        config.ProviderId,
-        baseUrl,
-        config.ApiKey,
-        string.IsNullOrWhiteSpace(config.AuthenticationHeader)
-            ? "Authorization"
-            : config.AuthenticationHeader.Trim(),
-        config.AuthenticationScheme,
-        config.Capabilities,
-        ProviderConnectionModels.Resolve(config),
-        string.IsNullOrWhiteSpace(config.ConfigurationVersion)
-            ? "1"
-            : config.ConfigurationVersion.Trim(),
-        config.ProbePath,
-        UserAgent: config.UserAgent);
-    return new OpenAICompatibleProviderAdapter(
-        options,
-        ProviderHttpClientFactory.Shared.CreateClient(config.ProviderId),
-        disposeHttpClient: true, blobResolver: blobResolver);
+    public static Task<int> Main(string[] args) =>
+        ChatCompletionsWorkerHost.RunAsync(args, Profile);
 }

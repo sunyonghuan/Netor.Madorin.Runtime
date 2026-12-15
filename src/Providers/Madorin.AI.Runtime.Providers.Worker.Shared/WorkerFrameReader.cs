@@ -69,6 +69,7 @@ internal static class FrameReader
         string? modelId = null;
         var useNonStreamingResponse = false;
         List<(string ToolId, string? DisplayName)>? tools = null;
+        var maximumBufferedBlobBytes = 64 * 1024 * 1024;
         var requestStart = -1;
         var requestLength = 0;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
@@ -120,6 +121,10 @@ internal static class FrameReader
 
                 requestLength = (int)(reader.BytesConsumed - start);
             }
+            else if (reader.ValueTextEquals("maximumBufferedBlobBytes"))
+            {
+                maximumBufferedBlobBytes = ReadNullableInt32(ref reader) ?? maximumBufferedBlobBytes;
+            }
             else
             {
                 reader.Skip();
@@ -149,8 +154,252 @@ internal static class FrameReader
             UserAgent = connection.UserAgent,
             ProbePath = connection.ProbePath,
             MaxTools = connection.MaxTools,
-            Tools = tools ?? []
+            Tools = tools ?? [],
+            MaximumBufferedBlobBytes = maximumBufferedBlobBytes
         };
+    }
+
+    public static int? ReadIntProperty(ReadOnlySpan<byte> frame, string name)
+    {
+        var reader = new Utf8JsonReader(frame);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+        {
+            return null;
+        }
+
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
+            if (reader.ValueTextEquals(name))
+            {
+                if (!reader.Read())
+                {
+                    return null;
+                }
+
+                return reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var value)
+                    ? value
+                    : null;
+            }
+
+            reader.Skip();
+        }
+
+        return null;
+    }
+
+    public static (string? InvocationId, string? Generation) ReadInvocationReference(
+        ReadOnlySpan<byte> frame)
+    {
+        var reader = new Utf8JsonReader(frame);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+        {
+            return (null, null);
+        }
+
+        string? invocationId = null;
+        string? generation = null;
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
+            if (reader.ValueTextEquals("invocationId"))
+            {
+                invocationId = ReadNullableString(ref reader);
+            }
+            else if (reader.ValueTextEquals("generation"))
+            {
+                generation = ReadNullableString(ref reader);
+            }
+            else
+            {
+                reader.Skip();
+            }
+        }
+
+        return (invocationId, generation);
+    }
+
+    public static WorkerBlobChunk? ReadBlobChunkMessage(ReadOnlySpan<byte> frame)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(frame);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return null;
+            }
+
+            string? invocationId = null;
+            string? generation = null;
+            string? transferId = null;
+            string? error = null;
+            long offset = 0;
+            byte[] data = [];
+            var endOfBlob = false;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
+                if (reader.ValueTextEquals("invocationId"))
+                {
+                    invocationId = ReadNullableString(ref reader);
+                }
+                else if (reader.ValueTextEquals("generation"))
+                {
+                    generation = ReadNullableString(ref reader);
+                }
+                else if (reader.ValueTextEquals("transferId"))
+                {
+                    transferId = ReadNullableString(ref reader);
+                }
+                else if (reader.ValueTextEquals("offset"))
+                {
+                    offset = ReadNullableInt64(ref reader) ?? 0;
+                }
+                else if (reader.ValueTextEquals("data"))
+                {
+                    if (!reader.Read())
+                    {
+                        return null;
+                    }
+
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        data = reader.ValueSpan.Length == 0 ? [] : reader.GetBytesFromBase64();
+                    }
+                    else if (reader.TokenType == JsonTokenType.Null)
+                    {
+                        data = [];
+                    }
+                    else if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                    {
+                        reader.Skip();
+                    }
+                }
+                else if (reader.ValueTextEquals("endOfBlob"))
+                {
+                    if (!reader.Read())
+                    {
+                        return null;
+                    }
+
+                    endOfBlob = reader.TokenType == JsonTokenType.True;
+                }
+                else if (reader.ValueTextEquals("error"))
+                {
+                    error = ReadNullableString(ref reader);
+                }
+                else
+                {
+                    reader.Skip();
+                }
+            }
+
+            return invocationId is null || transferId is null
+                ? null
+                : new WorkerBlobChunk(
+                    invocationId,
+                    generation,
+                    transferId,
+                    offset,
+                    data,
+                    endOfBlob,
+                    error);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
+    public static WorkerBlobWriteAck? ReadBlobWriteAckMessage(ReadOnlySpan<byte> frame)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(frame);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return null;
+            }
+
+            string? invocationId = null;
+            string? generation = null;
+            string? transferId = null;
+            string? operation = null;
+            string? error = null;
+            long offset = 0;
+            byte[]? blobJson = null;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
+                if (reader.ValueTextEquals("invocationId"))
+                {
+                    invocationId = ReadNullableString(ref reader);
+                }
+                else if (reader.ValueTextEquals("generation"))
+                {
+                    generation = ReadNullableString(ref reader);
+                }
+                else if (reader.ValueTextEquals("transferId"))
+                {
+                    transferId = ReadNullableString(ref reader);
+                }
+                else if (reader.ValueTextEquals("operation"))
+                {
+                    operation = ReadNullableString(ref reader);
+                }
+                else if (reader.ValueTextEquals("offset"))
+                {
+                    offset = ReadNullableInt64(ref reader) ?? 0;
+                }
+                else if (reader.ValueTextEquals("blob"))
+                {
+                    blobJson = ReadRawObject(ref reader, frame);
+                }
+                else if (reader.ValueTextEquals("error"))
+                {
+                    error = ReadNullableString(ref reader);
+                }
+                else
+                {
+                    reader.Skip();
+                }
+            }
+
+            return invocationId is null || transferId is null || operation is null
+                ? null
+                : new WorkerBlobWriteAck(
+                    invocationId,
+                    generation,
+                    transferId,
+                    operation,
+                    offset,
+                    blobJson,
+                    error);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static string? ReadNullableString(ref Utf8JsonReader reader)
@@ -191,6 +440,54 @@ internal static class FrameReader
         }
 
         return null;
+    }
+
+    private static long? ReadNullableInt64(ref Utf8JsonReader reader)
+    {
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out var value))
+        {
+            return value;
+        }
+
+        if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+        {
+            reader.Skip();
+        }
+
+        return null;
+    }
+
+    private static byte[]? ReadRawObject(ref Utf8JsonReader reader, ReadOnlySpan<byte> frame)
+    {
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return null;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            if (reader.TokenType is JsonTokenType.StartArray)
+            {
+                reader.Skip();
+            }
+
+            return null;
+        }
+
+        var start = (int)reader.TokenStartIndex;
+        reader.Skip();
+        var length = (int)(reader.BytesConsumed - start);
+        return frame.Slice(start, length).ToArray();
     }
 
     private static List<(string ToolId, string? DisplayName)> ReadTools(ref Utf8JsonReader reader)
