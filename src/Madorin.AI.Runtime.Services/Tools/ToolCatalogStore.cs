@@ -203,7 +203,7 @@ public sealed partial class ToolCatalogStore : IToolCatalogStore
         {
             throw new ArgumentOutOfRangeException(
                 nameof(descriptor),
-                "Tool timeouts must be between 1 and 3600 seconds.");
+                "Tool timeouts must be between 0 and 3600 seconds.");
         }
 
         var schemaResult = _schemaValidator.ValidateDescriptor(descriptor);
