@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Madorin.AI.Runtime.Providers.Worker.Shared;
 
-/// <summary>三个 OpenAI 兼容 Worker 共用的入口编排。</summary>
+/// <summary>OpenAI 兼容和专用兼容 Worker 共用的入口编排。</summary>
 internal static class ChatCompletionsWorkerHost
 {
     public static async Task<int> RunAsync(string[] args, ChatCompletionsProfile profile)
@@ -72,6 +72,24 @@ internal static class ChatCompletionsWorkerHost
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            return;
+        }
+        catch (CapabilityNotSupportedException ex)
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                await invocation.SendTerminalAsync(
+                        EventWriter.FailedWithMessage(
+                            invocation.Context.InvocationId,
+                            invocation.Context.Generation,
+                            "CapabilityNotSupported",
+                            ex.Message,
+                            retryable: false,
+                            category: "capability"),
+                        CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+
             return;
         }
         catch (Exception ex) when (ex is JsonException

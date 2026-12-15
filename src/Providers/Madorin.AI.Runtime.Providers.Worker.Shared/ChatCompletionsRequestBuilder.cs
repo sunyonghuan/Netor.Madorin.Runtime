@@ -18,16 +18,26 @@ internal static class ChatCompletionsRequestBuilder
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(blobReader);
+        var maxTools = context.MaxTools ?? profile.DefaultMaxTools;
+        if (maxTools is < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(context),
+                "Max tools must be zero, a positive integer, or null.");
+        }
+
         using var document = JsonDocument.Parse(context.RequestJson);
         var root = document.RootElement;
+        ValidateHistoryBoundaryAndCapabilities(root, context, profile);
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
         {
             writer.WriteStartObject();
             writer.WriteString("model", context.ModelId);
-            await WriteMessagesAsync(writer, root, context.Tools, blobReader, ct).ConfigureAwait(false);
+            await WriteMessagesAsync(writer, root, context.Tools, blobReader, profile, ct)
+                .ConfigureAwait(false);
             WriteRequestControl(writer, root);
-            WriteTools(writer, root);
+            WriteTools(writer, root, maxTools);
             WriteStructuredOutput(writer, root);
             var streaming = !context.UseNonStreamingResponse;
             writer.WriteBoolean("stream", streaming);
@@ -35,6 +45,13 @@ internal static class ChatCompletionsRequestBuilder
             {
                 writer.WriteStartObject("stream_options");
                 writer.WriteBoolean("include_usage", true);
+                writer.WriteEndObject();
+            }
+
+            if (profile.InjectThinkingEnabled)
+            {
+                writer.WriteStartObject("thinking");
+                writer.WriteString("type", "enabled");
                 writer.WriteEndObject();
             }
 
@@ -50,6 +67,7 @@ internal static class ChatCompletionsRequestBuilder
         JsonElement root,
         IReadOnlyList<(string ToolId, string? DisplayName)> tools,
         BlobReader blobReader,
+        ChatCompletionsProfile profile,
         CancellationToken ct)
     {
         writer.WriteStartArray("messages");
@@ -75,7 +93,7 @@ internal static class ChatCompletionsRequestBuilder
             if (!string.Equals(role, "tool", StringComparison.Ordinal)
                 && pendingAttachments.Count > 0)
             {
-                await WriteAttachmentMessageAsync(writer, pendingAttachments, blobReader, ct)
+                await WriteAttachmentMessageAsync(writer, pendingAttachments, blobReader, profile, ct)
                     .ConfigureAwait(false);
                 pendingAttachments.Clear();
             }
@@ -83,13 +101,19 @@ internal static class ChatCompletionsRequestBuilder
             switch (role)
             {
                 case "assistant":
-                    WriteAssistantMessage(writer, content, tools);
+                    WriteAssistantMessage(writer, content, tools, profile);
                     break;
                 case "tool":
                     WriteToolMessages(writer, content, pendingAttachments);
                     break;
                 default:
-                    await WriteTextOrMultipartMessageAsync(writer, role, content, blobReader, ct)
+                    await WriteTextOrMultipartMessageAsync(
+                            writer,
+                            role,
+                            content,
+                            blobReader,
+                            profile,
+                            ct)
                         .ConfigureAwait(false);
                     break;
             }
@@ -97,7 +121,7 @@ internal static class ChatCompletionsRequestBuilder
 
         if (pendingAttachments.Count > 0)
         {
-            await WriteAttachmentMessageAsync(writer, pendingAttachments, blobReader, ct)
+            await WriteAttachmentMessageAsync(writer, pendingAttachments, blobReader, profile, ct)
                 .ConfigureAwait(false);
         }
 
@@ -107,7 +131,8 @@ internal static class ChatCompletionsRequestBuilder
     private static void WriteAssistantMessage(
         Utf8JsonWriter writer,
         JsonElement content,
-        IReadOnlyList<(string ToolId, string? DisplayName)> tools)
+        IReadOnlyList<(string ToolId, string? DisplayName)> tools,
+        ChatCompletionsProfile profile)
     {
         var text = new StringBuilder();
         var toolCalls = new List<JsonElement>();
@@ -161,6 +186,10 @@ internal static class ChatCompletionsRequestBuilder
             }
 
             writer.WriteEndArray();
+            if (profile.MarkAssistantToolCallsPartial)
+            {
+                writer.WriteBoolean("partial", true);
+            }
         }
 
         writer.WriteEndObject();
@@ -256,6 +285,7 @@ internal static class ChatCompletionsRequestBuilder
         string role,
         JsonElement content,
         BlobReader blobReader,
+        ChatCompletionsProfile profile,
         CancellationToken ct)
     {
         writer.WriteStartObject();
@@ -285,10 +315,18 @@ internal static class ChatCompletionsRequestBuilder
                     switch (type)
                     {
                         case "text":
-                            WriteTextPart(writer, GetString(block, "text") ?? string.Empty);
+                            var text = GetString(block, "text") ?? string.Empty;
+                            if (!profile.OmitEmptyTextParts || !string.IsNullOrWhiteSpace(text))
+                            {
+                                WriteTextPart(writer, text);
+                            }
+
                             break;
                         case "blob_ref":
-                            await WriteBlobPartAsync(writer, block, blobReader, ct).ConfigureAwait(false);
+                            await WriteBlobPartAsync(writer, block, blobReader, profile, ct)
+                                .ConfigureAwait(false);
+                            break;
+                        case "reasoning":
                             break;
                         default:
                             throw new NotSupportedException(
@@ -324,6 +362,7 @@ internal static class ChatCompletionsRequestBuilder
         Utf8JsonWriter writer,
         List<PendingPart> pendingAttachments,
         BlobReader blobReader,
+        ChatCompletionsProfile profile,
         CancellationToken ct)
     {
         writer.WriteStartObject();
@@ -337,7 +376,8 @@ internal static class ChatCompletionsRequestBuilder
             }
             else
             {
-                await WriteBlobPartAsync(writer, part.Blob, blobReader, ct).ConfigureAwait(false);
+                await WriteBlobPartAsync(writer, part.Blob, blobReader, profile, ct)
+                    .ConfigureAwait(false);
             }
         }
 
@@ -357,6 +397,7 @@ internal static class ChatCompletionsRequestBuilder
         Utf8JsonWriter writer,
         JsonElement block,
         BlobReader blobReader,
+        ChatCompletionsProfile profile,
         CancellationToken ct)
     {
         if (!block.TryGetProperty("blob", out var blob) || blob.ValueKind != JsonValueKind.Object)
@@ -365,12 +406,26 @@ internal static class ChatCompletionsRequestBuilder
         }
 
         var mediaType = GetString(blob, "contentType") ?? string.Empty;
+        var isVideo = mediaType.StartsWith("video/", StringComparison.OrdinalIgnoreCase);
+        if (isVideo
+            && profile.MaximumInlineVideoEncodedBytes is { } maximumInlineVideoEncodedBytes)
+        {
+            ValidateInlineVideoSize(blob, mediaType, maximumInlineVideoEncodedBytes);
+        }
+
         var dataUrl = await blobReader.ReadAsDataUrlAsync(blob, ct).ConfigureAwait(false);
         writer.WriteStartObject();
         if (mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
         {
             writer.WriteString("type", "image_url");
             writer.WriteStartObject("image_url");
+            writer.WriteString("url", dataUrl);
+            writer.WriteEndObject();
+        }
+        else if (isVideo && profile.UseVideoUrlContent)
+        {
+            writer.WriteString("type", "video_url");
+            writer.WriteStartObject("video_url");
             writer.WriteString("url", dataUrl);
             writer.WriteEndObject();
         }
@@ -460,7 +515,7 @@ internal static class ChatCompletionsRequestBuilder
         return false;
     }
 
-    private static void WriteTools(Utf8JsonWriter writer, JsonElement root)
+    private static void WriteTools(Utf8JsonWriter writer, JsonElement root, int? maxTools)
     {
         if (!root.TryGetProperty("tools", out var tools)
             || tools.ValueKind != JsonValueKind.Array
@@ -469,8 +524,11 @@ internal static class ChatCompletionsRequestBuilder
             return;
         }
 
+        var totalCount = tools.GetArrayLength();
+        var retainedCount = maxTools is > 0 ? Math.Min(totalCount, maxTools.Value) : totalCount;
         var names = new HashSet<string>(StringComparer.Ordinal);
         writer.WriteStartArray("tools");
+        var index = 0;
         foreach (var tool in tools.EnumerateArray())
         {
             var toolId = GetString(tool, "toolId") ?? string.Empty;
@@ -480,6 +538,11 @@ internal static class ChatCompletionsRequestBuilder
             {
                 throw new InvalidOperationException(
                     $"Provider tool name '{providerName}' is duplicated in the current tool catalog.");
+            }
+
+            if (index++ >= retainedCount)
+            {
+                continue;
             }
 
             writer.WriteStartObject();
@@ -572,6 +635,115 @@ internal static class ChatCompletionsRequestBuilder
         _ => "wav"
     };
 
+    private static void ValidateInlineVideoSize(
+        JsonElement blob,
+        string mediaType,
+        int maximumEncodedBytes)
+    {
+        if (!blob.TryGetProperty("length", out var lengthElement)
+            || lengthElement.ValueKind != JsonValueKind.Number
+            || !lengthElement.TryGetInt64(out var length)
+            || length < 0)
+        {
+            throw new InvalidDataException("Attachment descriptor has an invalid length.");
+        }
+
+        var prefix = $"data:{mediaType};base64,";
+        var maximumBase64Length = (long)maximumEncodedBytes - Encoding.UTF8.GetByteCount(prefix) - 1;
+        if (maximumBase64Length < 0)
+        {
+            throw new InvalidDataException(
+                "The Aliyun inline video exceeds the 10 MB encoded data URI limit.");
+        }
+
+        var maximumRawLength = (maximumBase64Length / 4) * 3;
+        if (length > maximumRawLength)
+        {
+            throw new InvalidDataException(
+                "The Aliyun inline video exceeds the 10 MB encoded data URI limit.");
+        }
+    }
+
+    private static void ValidateHistoryBoundaryAndCapabilities(
+        JsonElement root,
+        InvokeContext context,
+        ChatCompletionsProfile profile)
+    {
+        if (!root.TryGetProperty("messages", out var messages)
+            || messages.ValueKind != JsonValueKind.Array)
+        {
+            if (context.HistoryMessageCount != 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(context),
+                    "HistoryMessageCount must identify a leading message prefix.");
+            }
+
+            return;
+        }
+
+        var messageCount = messages.GetArrayLength();
+        if (context.HistoryMessageCount < 0 || context.HistoryMessageCount > messageCount)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(context),
+                "HistoryMessageCount must identify a leading message prefix.");
+        }
+
+        var reasoning = context.ConnectionCapabilities?.Reasoning ?? profile.Reasoning;
+        var toolCalling = context.ConnectionCapabilities?.ToolCalling ?? true;
+        if (reasoning && toolCalling)
+        {
+            return;
+        }
+
+        var index = 0;
+        foreach (var message in messages.EnumerateArray())
+        {
+            if (index++ < context.HistoryMessageCount)
+            {
+                continue;
+            }
+
+            if (message.ValueKind == JsonValueKind.Object
+                && message.TryGetProperty("content", out var content))
+            {
+                ValidateCurrentContent(content, reasoning, toolCalling);
+            }
+        }
+    }
+
+    private static void ValidateCurrentContent(
+        JsonElement content,
+        bool reasoning,
+        bool toolCalling)
+    {
+        if (content.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        foreach (var block in content.EnumerateArray())
+        {
+            var type = GetString(block, "type");
+            if (type is "tool_call" or "tool_result" && !toolCalling)
+            {
+                throw new CapabilityNotSupportedException("tool_calling");
+            }
+
+            if (type == "reasoning" && !reasoning)
+            {
+                throw new CapabilityNotSupportedException("reasoning");
+            }
+
+            if (type == "tool_result"
+                && block.TryGetProperty("content", out var nested))
+            {
+                ValidateCurrentContent(nested, reasoning, toolCalling);
+            }
+        }
+    }
+
     private static string? GetString(JsonElement element, string propertyName)
     {
         if (element.ValueKind != JsonValueKind.Object)
@@ -591,4 +763,10 @@ internal static class ChatCompletionsRequestBuilder
 
         public static PendingPart BlobPart(JsonElement block) => new(false, null, block);
     }
+}
+
+internal sealed class CapabilityNotSupportedException(string capability)
+    : Exception($"Provider capability '{capability}' is not supported for this request.")
+{
+    public string Capability { get; } = capability;
 }

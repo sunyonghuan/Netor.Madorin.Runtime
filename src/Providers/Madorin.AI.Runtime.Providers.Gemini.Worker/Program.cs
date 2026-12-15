@@ -1,50 +1,17 @@
-using Madorin.AI.Runtime.Providers.Abstractions;
-using Madorin.AI.Runtime.Providers.Gemini;
-using Madorin.AI.Runtime.Providers.WorkerHost;
+using Madorin.AI.Runtime.Providers.Worker.Shared;
 
-const string Protocol = "Gemini";
-const string Slug = "gemini";
+namespace Madorin.AI.Runtime.Providers.Gemini.Worker;
 
-var slug = Slug;
-for (var i = 0; i < args.Length - 1; i++)
+internal static class Program
 {
-    if (args[i] == "--slug")
-    {
-        slug = args[i + 1];
-        break;
-    }
-}
+    private static readonly ChatCompletionsProfile Profile = new(
+        Slug: "gemini",
+        Protocol: "Gemini",
+        DisplayName: "Gemini",
+        DefaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        RequireApiKey: true,
+        IncludeUsageInStream: true);
 
-if (!string.Equals(slug, Slug, StringComparison.Ordinal))
-{
-    Console.Error.WriteLine($"slug '{slug}' is not '{Slug}'.");
-    return 1;
-}
-
-var streams = ProviderWorkerStreams.Bind();
-return await ProviderWorkerHost.RunWithBlobResolverAsync(
-    Protocol,
-    Slug,
-    BuildAdapter,
-    streams.Stdin,
-    streams.Stdout,
-    streams.Stderr,
-    declaredCapabilities: null,
-    declaredModels: Madorin.AI.Runtime.Providers.Gemini.GeminiModelCatalog.All);
-
-static IRuntimeProviderAdapter BuildAdapter(ProviderConnectionConfig config, IProviderBlobResolver blobResolver)
-{
-    ArgumentNullException.ThrowIfNull(config);
-    return new GeminiProviderAdapter(
-        new GeminiProviderOptions(
-            config.ProviderId,
-            config.ApiKey,
-            string.IsNullOrWhiteSpace(config.BaseUrl)
-                ? GeminiModelCatalog.DefaultBaseUrl
-                : config.BaseUrl.Trim(),
-            config.Capabilities,
-            ProviderConnectionModels.Resolve(config, Madorin.AI.Runtime.Providers.Gemini.GeminiModelCatalog.All),
-            string.IsNullOrWhiteSpace(config.ConfigurationVersion)
-                ? "1"
-                : config.ConfigurationVersion.Trim()), blobResolver: blobResolver);
+    public static Task<int> Main(string[] args) =>
+        ChatCompletionsWorkerHost.RunAsync(args, Profile);
 }

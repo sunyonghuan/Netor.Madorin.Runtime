@@ -145,7 +145,8 @@ internal static class EventWriter
         string? generation,
         string code,
         string message,
-        bool retryable = false)
+        bool retryable = false,
+        string category = "provider")
     {
         var diagnosticId = Guid.NewGuid().ToString("N");
         return Write(invocationId, generation, static (writer, state) =>
@@ -153,12 +154,12 @@ internal static class EventWriter
             writer.WriteString("type", "invocation_failed");
             writer.WriteStartObject("error");
             writer.WriteString("code", state.Code);
-            writer.WriteString("category", "provider");
+            writer.WriteString("category", state.Category);
             writer.WriteString("message", state.Message);
             writer.WriteBoolean("isRetryable", state.Retryable);
             writer.WriteString("diagnosticId", state.DiagnosticId);
             writer.WriteEndObject();
-        }, (Code: code, Message: message, Retryable: retryable, DiagnosticId: diagnosticId));
+        }, (Code: code, Category: category, Message: message, Retryable: retryable, DiagnosticId: diagnosticId));
     }
 
     private static byte[] Delta(string type, string propertyName, string invocationId, string? generation, string delta) =>

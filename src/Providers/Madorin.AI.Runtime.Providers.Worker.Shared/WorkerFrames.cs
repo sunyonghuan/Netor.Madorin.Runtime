@@ -21,6 +21,9 @@ internal static class FrameTypes
     public const string BlobWriteAck = "blob.write.ack";
 }
 
+/// <summary>单次 invoke 连接声明的必要能力子集，用于请求边界校验。</summary>
+internal readonly record struct InvokeCapabilities(bool Reasoning, bool ToolCalling);
+
 /// <summary>
 /// 从 invoke 帧中提取出的调用上下文。请求体其余部分在 <see cref="RequestJson"/> 中原样保留，
 /// 不做完整反序列化；仅解析 Worker 必需的连接与请求字段。
@@ -51,6 +54,12 @@ internal sealed record InvokeContext(
     public string? ProbePath { get; init; }
 
     public int? MaxTools { get; init; }
+
+    /// <summary>连接配置显式声明的能力；未提供时回落到 Worker profile 默认值。</summary>
+    public InvokeCapabilities? ConnectionCapabilities { get; init; }
+
+    /// <summary>宿主标记的规范历史前缀长度；用于区分可过滤历史与必须校验的当前调用。</summary>
+    public int HistoryMessageCount { get; init; }
 
     /// <summary>工具 ID 与展示名的映射，用于把模型返回的函数名还原为 Runtime 工具 ID。</summary>
     public IReadOnlyList<(string ToolId, string? DisplayName)> Tools { get; init; } = [];

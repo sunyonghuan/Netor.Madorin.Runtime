@@ -70,6 +70,7 @@ internal static class FrameReader
         var useNonStreamingResponse = false;
         List<(string ToolId, string? DisplayName)>? tools = null;
         var maximumBufferedBlobBytes = 64 * 1024 * 1024;
+        var historyMessageCount = 0;
         var requestStart = -1;
         var requestLength = 0;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
@@ -125,6 +126,10 @@ internal static class FrameReader
             {
                 maximumBufferedBlobBytes = ReadNullableInt32(ref reader) ?? maximumBufferedBlobBytes;
             }
+            else if (reader.ValueTextEquals("historyMessageCount"))
+            {
+                historyMessageCount = ReadNullableInt32(ref reader) ?? 0;
+            }
             else
             {
                 reader.Skip();
@@ -155,7 +160,9 @@ internal static class FrameReader
             ProbePath = connection.ProbePath,
             MaxTools = connection.MaxTools,
             Tools = tools ?? [],
-            MaximumBufferedBlobBytes = maximumBufferedBlobBytes
+            MaximumBufferedBlobBytes = maximumBufferedBlobBytes,
+            ConnectionCapabilities = connection.Capabilities,
+            HistoryMessageCount = historyMessageCount
         };
     }
 
@@ -558,6 +565,7 @@ internal static class FrameReader
         string? userAgent = null;
         string? probePath = null;
         int? maxTools = null;
+        InvokeCapabilities? capabilities = null;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
             if (reader.TokenType != JsonTokenType.PropertyName)
@@ -609,6 +617,10 @@ internal static class FrameReader
             {
                 maxTools = ReadNullableInt32(ref reader);
             }
+            else if (reader.ValueTextEquals("capabilities"))
+            {
+                capabilities = ReadCapabilities(ref reader);
+            }
             else
             {
                 reader.Skip();
@@ -626,7 +638,69 @@ internal static class FrameReader
             configurationVersion,
             userAgent,
             probePath,
-            maxTools);
+            maxTools,
+            capabilities);
+    }
+
+    private static InvokeCapabilities? ReadCapabilities(ref Utf8JsonReader reader)
+    {
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            if (reader.TokenType == JsonTokenType.StartArray)
+            {
+                reader.Skip();
+            }
+
+            return null;
+        }
+
+        var reasoning = false;
+        var toolCalling = true;
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
+            if (reader.ValueTextEquals("reasoning"))
+            {
+                if (!reader.Read())
+                {
+                    break;
+                }
+
+                reasoning = reader.TokenType == JsonTokenType.True;
+                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                {
+                    reader.Skip();
+                }
+            }
+            else if (reader.ValueTextEquals("toolCalling"))
+            {
+                if (!reader.Read())
+                {
+                    break;
+                }
+
+                toolCalling = reader.TokenType != JsonTokenType.False;
+                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                {
+                    reader.Skip();
+                }
+            }
+            else
+            {
+                reader.Skip();
+            }
+        }
+
+        return new InvokeCapabilities(reasoning, toolCalling);
     }
 
     private readonly record struct ConnectionSnapshot(
@@ -640,7 +714,8 @@ internal static class FrameReader
         string? ConfigurationVersion,
         string? UserAgent,
         string? ProbePath,
-        int? MaxTools);
+        int? MaxTools,
+        InvokeCapabilities? Capabilities);
 
     /// <summary>读取 blob.chunk 帧：返回字节片段，失败时返回 error 文本。</summary>
     public static (byte[]? Data, bool EndOfBlob, string? Error) ReadBlobChunk(ReadOnlySpan<byte> frame)

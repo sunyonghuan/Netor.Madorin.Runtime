@@ -226,7 +226,11 @@ public sealed class WorkerChatCompletionsTests
                 [new ToolResultContentBlock("call-1", "tool-weather", true, [new TextContentBlock("sunny")])]),
             new(RuntimeProviderRoles.User, [new TextContentBlock("continue")])
         ];
-        var request = CreateRequest(connection, [WeatherTool()]) with { Messages = messages };
+        var request = CreateRequest(connection, [WeatherTool()]) with
+        {
+            Messages = messages,
+            HistoryMessageCount = 3
+        };
         var events = await ProviderAdapterTestFactory.CollectAsync(
             supervisor.CreateAdapter("OpenAI Compatible", connection),
             request,

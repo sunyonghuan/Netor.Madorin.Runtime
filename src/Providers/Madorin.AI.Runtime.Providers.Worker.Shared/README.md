@@ -4,8 +4,8 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `WorkerFrames.cs` | 帧类型常量、`InvokeContext`（含输出附件缓冲上限）、长度前缀帧读写 |
-| `WorkerFrameReader.cs` | 扫描 invoke/ping/blob 帧，解析调用引用、blob 分片与写入确认，不构建整棵对象树 |
+| `WorkerFrames.cs` | 帧类型常量、`InvokeContext`（含输出附件缓冲上限、历史前缀长度与连接能力）、长度前缀帧读写 |
+| `WorkerFrameReader.cs` | 扫描 invoke/ping/blob 帧，解析调用引用、历史边界、连接能力、blob 分片与写入确认，不构建整棵对象树 |
 | `WorkerEventWriter.cs` | 直接写出宿主可识别的 event 帧 JSON |
 | `WorkerBlobReader.cs` | 通过 blob.read 分片读取附件，校验长度/可选 SHA-256 并拼成 data URI |
 | `WorkerBlobTransport.cs` | blob 分片响应与写入确认的记录及传输接口 |
@@ -13,10 +13,10 @@
 | `WorkerInvocation.cs` | 单次调用的事件发送、取消、blob 路由与唯一终态控制 |
 | `WorkerSession.cs` | 并发帧会话：单读循环分发 hello/ping/invoke/cancel/blob/shutdown，出站帧串行写入 |
 | `WorkerToolNamePolicy.cs` | 工具名映射与回解析，语义与宿主 `ProviderToolNamePolicy` 对齐 |
-| `ChatCompletionsProfile.cs` | OpenAI 兼容 Worker 的 slug、协议、默认基址、认证与能力声明 |
-| `ChatCompletionsRequestBuilder.cs` | 将 Runtime 请求直接搬运为 Chat Completions JSON（消息、工具、附件、控制项、结构化输出） |
-| `ChatCompletionsClient.cs` | Chat Completions HTTP 调用、SSE/非流式响应、工具/推理/usage/音频输出与错误归一 |
-| `ChatCompletionsWorkerHost.cs` | 三个 OpenAI 兼容 Worker 共用的启动、slug 校验、会话与请求准备编排 |
+| `ChatCompletionsProfile.cs` | 兼容与专用兼容 Worker 的 slug、协议、默认基址、认证、能力声明与端点模式 |
+| `ChatCompletionsRequestBuilder.cs` | 将 Runtime 请求直接搬运为 Chat Completions JSON（消息、工具、附件、控制项、结构化输出），并执行历史/能力边界校验 |
+| `ChatCompletionsClient.cs` | Chat Completions HTTP 调用（含 Azure deployment 端点与 `api-key` 认证）、SSE/非流式响应、工具/推理/usage/音频输出与错误归一 |
+| `ChatCompletionsWorkerHost.cs` | 7 个 Chat Completions 系列 Worker 共用的启动、slug 校验、会话、能力错误映射与请求准备编排 |
 
 Worker 工程在 `.csproj` 中链接这些文件，例如：
 

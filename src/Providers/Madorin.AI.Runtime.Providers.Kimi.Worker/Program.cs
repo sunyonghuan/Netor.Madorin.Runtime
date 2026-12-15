@@ -1,46 +1,22 @@
-using Madorin.AI.Runtime.Providers.Abstractions;
-using Madorin.AI.Runtime.Providers.Kimi;
-using Madorin.AI.Runtime.Providers.WorkerHost;
+using Madorin.AI.Runtime.Providers.Worker.Shared;
 
-const string Protocol = "Kimi";
-const string Slug = "kimi";
+namespace Madorin.AI.Runtime.Providers.Kimi.Worker;
 
-var slug = Slug;
-for (var i = 0; i < args.Length - 1; i++)
+internal static class Program
 {
-    if (args[i] == "--slug")
-    {
-        slug = args[i + 1];
-        break;
-    }
-}
+    private static readonly ChatCompletionsProfile Profile = new(
+        Slug: "kimi",
+        Protocol: "Kimi",
+        DisplayName: "Kimi",
+        DefaultBaseUrl: "https://api.moonshot.cn/v1",
+        RequireApiKey: true,
+        IncludeUsageInStream: true,
+        Reasoning: true,
+        InjectThinkingEnabled: true,
+        MarkAssistantToolCallsPartial: true,
+        OmitEmptyTextParts: true,
+        DefaultMaxTools: 128);
 
-if (!string.Equals(slug, Slug, StringComparison.Ordinal))
-{
-    Console.Error.WriteLine($"slug '{slug}' is not '{Slug}'.");
-    return 1;
-}
-
-var streams = ProviderWorkerStreams.Bind();
-return await ProviderWorkerHost.RunWithBlobResolverAsync(
-    Protocol,
-    Slug,
-    BuildAdapter,
-    streams.Stdin,
-    streams.Stdout,
-    streams.Stderr,
-    declaredCapabilities: null,
-    declaredModels: Madorin.AI.Runtime.Providers.Kimi.Models.KimiModelCatalog.All);
-
-static IRuntimeProviderAdapter BuildAdapter(ProviderConnectionConfig config, IProviderBlobResolver blobResolver)
-{
-    ArgumentNullException.ThrowIfNull(config);
-    return new KimiProviderAdapter(
-        config.ApiKey,
-        baseUrl: string.IsNullOrWhiteSpace(config.BaseUrl)
-            ? "https://api.moonshot.cn/v1"
-            : config.BaseUrl.Trim(),
-        models: ProviderConnectionModels.Resolve(config, Madorin.AI.Runtime.Providers.Kimi.Models.KimiModelCatalog.All),
-        providerId: config.ProviderId,
-        maxTools: config.MaxTools, blobResolver: blobResolver);
+    public static Task<int> Main(string[] args) =>
+        ChatCompletionsWorkerHost.RunAsync(args, Profile);
 }

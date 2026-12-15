@@ -277,7 +277,10 @@ public sealed class WorkerBlobInputTests
 
         var current = await ProviderAdapterTestFactory.CollectAsync(adapter,
             request with { InvocationId = "current-reasoning", HistoryMessageCount = 0 }, TestContext.CancellationToken);
-        Assert.ContainsSingle(current.OfType<InvocationFailedProviderEvent>());
+        var failure = Assert.ContainsSingle(current.OfType<InvocationFailedProviderEvent>());
+        Assert.AreEqual("CapabilityNotSupported", failure.Error.Code);
+        Assert.AreEqual("capability", failure.Error.Category);
+        Assert.IsFalse(failure.Error.IsRetryable);
         Assert.ContainsSingle(server.Requests);
     }
 

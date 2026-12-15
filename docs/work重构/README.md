@@ -1,6 +1,6 @@
 # Worker 零依赖重构专项
 
-> 文档状态：P0、P1 已完成；P2 源码改写与离线测试完成（真实测试待 P6） · 总进度：0 / 9（验收口径；源码改写 3 / 9）
+> 文档状态：P0、P1 已完成；P2、P3 源码改写与离线测试完成（真实测试待 P6） · 总进度：0 / 9（验收口径；源码改写 7 / 9）
 >
 > 依据：[16-Provider-Lite-Worker改写经验](../开发文档/16-Provider-Lite-Worker改写经验.md)
 >
@@ -18,11 +18,12 @@
 ## 2. 当前状态
 
 - DeepSeek Worker 已转正为正式 Worker，产物名 `madorin-provider-deepseek`，零项目引用。
-- OpenAI Compatible、Ollama、GLM 已完成零依赖改写，不再引用 `Providers.WorkerHost`、各自 Provider 库或 Contracts/Abstractions/MEAI/OpenAI SDK；其余 6 个 Worker 仍待改写。
+- OpenAI Compatible、Ollama、GLM、Kimi、Aliyun、Azure OpenAI、Gemini 已完成零依赖改写，不再引用 `Providers.WorkerHost`、各自 Provider 库或 Contracts/Abstractions/MEAI/OpenAI SDK；其余 OpenAI、Anthropic 两个 Worker 仍待改写。
 - P0 已完成：9 个 Worker 依赖、slug/manifest、配置来源、待决项与改动边界已落盘，见 [P0 现状盘点与范围冻结](./执行/01-P0-现状盘点与范围冻结.md)。
 - P1 已完成：共享最小件已抽取并接入 DeepSeek，协议基线与一致性/失败用例已落盘，见 [P1 公共最小件与协议核对](./执行/02-P1-共享最小件与协议核对.md)。
 - P2 已完成源码与离线测试：OpenAI Compatible、Ollama、GLM 共用 Chat Completions 搬运器与会话实现，见 [P2 第 1 批 OpenAI 兼容 Worker](./执行/03-P2-第1批OpenAI兼容Worker.md)。
-- 下一步进入 P3：改写 Kimi、Aliyun、Azure OpenAI、Gemini；真实 Provider 冒烟与 AOT 体积在 P6 收口。
+- P3 已完成源码与离线测试：Kimi、Aliyun、Azure OpenAI、Gemini 专用兼容 Worker 复用共享搬运器，并补齐历史/能力边界，见 [P3 第 2 批专用兼容 Worker](./执行/04-P3-第2批专用兼容Worker.md)。
+- 下一步进入 P4：改写 OpenAI Worker（Responses API）；真实 Provider 冒烟与 AOT 体积在 P6 收口。
 
 ## 3. 不可变约束
 

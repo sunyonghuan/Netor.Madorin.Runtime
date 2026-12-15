@@ -63,12 +63,13 @@ internal sealed class ChatCompletionsClient : IDisposable
             return;
         }
 
-        if (!Uri.TryCreate(baseUrl.TrimEnd('/') + "/chat/completions", UriKind.Absolute, out var endpoint))
+        var (endpoint, endpointError) = BuildEndpoint(baseUrl, context, profile);
+        if (endpoint is null)
         {
             await SendFailureAsync(
                     invocation,
                     "ProviderRequestFailed",
-                    $"{profile.DisplayName} base URL is invalid.",
+                    endpointError ?? $"{profile.DisplayName} base URL is invalid.",
                     retryable: false)
                 .ConfigureAwait(false);
             return;
@@ -201,11 +202,67 @@ internal sealed class ChatCompletionsClient : IDisposable
             ? DefaultUserAgent
             : context.UserAgent.Trim();
         request.Headers.UserAgent.ParseAdd(userAgent);
-        ApplyAuthentication(request, context);
+        ApplyAuthentication(request, context, profile);
         return request;
     }
 
-    private static void ApplyAuthentication(HttpRequestMessage request, InvokeContext context)
+    private static (Uri? Endpoint, string? Error) BuildEndpoint(
+        string baseUrl,
+        InvokeContext context,
+        ChatCompletionsProfile profile)
+    {
+        if (profile.EndpointMode != ChatCompletionsEndpointMode.AzureDeployment)
+        {
+            return Uri.TryCreate(
+                baseUrl.TrimEnd('/') + "/chat/completions",
+                UriKind.Absolute,
+                out var standardEndpoint)
+                ? (standardEndpoint, null)
+                : (null, $"{profile.DisplayName} base URL is invalid.");
+        }
+
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var resourceEndpoint)
+            || resourceEndpoint.Scheme is not ("http" or "https"))
+        {
+            return (null, $"{profile.DisplayName} base URL is invalid.");
+        }
+
+        if (!string.IsNullOrEmpty(resourceEndpoint.Query)
+            || !string.IsNullOrEmpty(resourceEndpoint.Fragment))
+        {
+            return (null, $"{profile.DisplayName} base URL cannot contain a query or fragment.");
+        }
+
+        var apiVersion = string.IsNullOrWhiteSpace(context.ApiVersion)
+            ? profile.DefaultApiVersion
+            : context.ApiVersion.Trim();
+        if (apiVersion is null || !IsValidApiVersion(apiVersion))
+        {
+            return (null, $"{profile.DisplayName} API version is invalid.");
+        }
+
+        var builder = new UriBuilder(resourceEndpoint)
+        {
+            Query = string.Empty,
+            Fragment = string.Empty
+        };
+        var basePath = builder.Path.TrimEnd('/');
+        builder.Path =
+            $"{basePath}/openai/deployments/{Uri.EscapeDataString(context.ModelId)}/chat/completions";
+        builder.Query = "api-version=" + Uri.EscapeDataString(apiVersion);
+        return (builder.Uri, null);
+    }
+
+    private static bool IsValidApiVersion(string apiVersion) =>
+        !string.IsNullOrWhiteSpace(apiVersion)
+        && apiVersion.Length <= 128
+        && apiVersion.All(static character =>
+            char.IsAsciiLetterOrDigit(character) || character is '.' or '-');
+
+    private static void ApplyAuthentication(
+        HttpRequestMessage request,
+        InvokeContext context,
+        ChatCompletionsProfile profile)
     {
         var apiKey = context.ApiKey;
         if (string.IsNullOrWhiteSpace(apiKey))
@@ -213,11 +270,18 @@ internal sealed class ChatCompletionsClient : IDisposable
             return;
         }
 
-        var header = string.IsNullOrWhiteSpace(context.AuthenticationHeader)
-            ? "Authorization"
-            : context.AuthenticationHeader.Trim();
+        var header = "Authorization";
+        if (!string.IsNullOrWhiteSpace(context.AuthenticationHeader))
+        {
+            header = context.AuthenticationHeader.Trim();
+        }
+        else if (!string.IsNullOrWhiteSpace(profile.DefaultAuthenticationHeader))
+        {
+            header = profile.DefaultAuthenticationHeader;
+        }
+
         var scheme = string.IsNullOrWhiteSpace(context.AuthenticationScheme)
-            ? null
+            ? profile.DefaultAuthenticationScheme
             : context.AuthenticationScheme.Trim();
         if (string.Equals(header, "Authorization", StringComparison.OrdinalIgnoreCase))
         {
