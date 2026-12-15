@@ -14,7 +14,7 @@
 | GLM | WorkerHost + GLM | 零依赖 Lite | OpenAI 兼容（智谱） |
 | Ollama | WorkerHost + Ollama | 零依赖 Lite | OpenAI 兼容（本地） |
 | Anthropic | WorkerHost + Anthropic（MAF） | 零依赖 Lite | Messages API |
-| Gemini | WorkerHost + Gemini | 零依赖 Lite | generateContent |
+| Gemini | WorkerHost + Gemini | 零依赖 Lite | OpenAI 兼容（Chat Completions）+ Gemini 模型目录 |
 
 DeepSeek Worker 已完成转正，不在本批改写范围。
 
@@ -25,9 +25,9 @@ DeepSeek Worker 已完成转正，不在本批改写范围。
 | 批次 | 对象 | 依据 | 风险 |
 | --- | --- | --- | --- |
 | 第 1 批 | OpenAI Compatible、Ollama、GLM | 都是标准 OpenAI 兼容 Chat Completions，可复用同一搬运器 | 低 |
-| 第 2 批 | Kimi、Aliyun、Azure OpenAI | OpenAI 兼容基础上叠加专用 base URL / 认证头 / 模型目录 | 中 |
-| 第 3 批 | OpenAI | 优先 Chat Completions，确认是否需要 Responses/结构化输出 | 中 |
-| 第 4 批 | Anthropic、Gemini | 非 OpenAI 协议，需单独核对字段 | 高 |
+| 第 2 批 | Kimi、Aliyun、Azure OpenAI、Gemini | OpenAI 兼容基础上叠加专用 base URL / 认证头 / 模型目录 | 中 |
+| 第 3 批 | OpenAI | 当前为 Responses API，需确认 Responses 搬运范围与 Chat Completions 边界 | 高 |
+| 第 4 批 | Anthropic | 原生 Messages API，需单独核对字段与 thinking/tool_use 事件 | 高 |
 
 每批先核对目标 Provider 的官方请求/响应字段、模型 ID 与能力声明，再开始搬运；不沿用旧目录或旧模型名。
 
@@ -39,9 +39,10 @@ DeepSeek Worker 已完成转正，不在本批改写范围。
 
 ## 4. 待决项
 
-- OpenAI Worker 是否需要支持 Responses API；优先按 Chat Completions 落地，Responses 作为后续追加。
-- Gemini 的附件、工具调用与 usage 字段与 OpenAI 差异较大，需单独核对官方文档。
-- Ollama 本地服务在真实 CLI 测试时是否始终可用，测试环境与凭据来源待确认。
+- OpenAI Worker 当前已使用 Responses API；是否完整搬运 Responses、是否同时保留 Chat Completions 兼容，需在 P1 定稿。
+- Gemini 实际走 OpenAI 兼容层 + Gemini 模型目录，仍需核对目标端点、附件与 usage 字段。
+- Ollama 本机已安装但服务 11434 未监听且无配置条目；本地服务与真实测试端点待确认。
+- Azure OpenAI、Gemini、GLM、Ollama 当前缺少真实测试配置/凭据。
 
 ## 5. 风险控制
 

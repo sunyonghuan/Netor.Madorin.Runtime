@@ -1,6 +1,6 @@
 # Worker 零依赖重构专项
 
-> 文档状态：规划中 · 总进度：0 / 9（Worker 个数口径）
+> 文档状态：P0 已完成 · 总进度：0 / 9（Worker 个数口径）
 >
 > 依据：[16-Provider-Lite-Worker改写经验](../开发文档/16-Provider-Lite-Worker改写经验.md)
 >
@@ -19,7 +19,8 @@
 
 - DeepSeek Worker 已转正为正式 Worker，产物名 `madorin-provider-deepseek`，零项目引用。
 - 其余 9 个 Worker 仍引用 `Providers.WorkerHost` 与各自 Provider 库。
-- 本专项尚未开始实际改写，仅完成范围盘点与执行计划落盘。
+- P0 已完成：9 个 Worker 依赖、slug/manifest、配置来源、待决项与改动边界已落盘，见 [P0 现状盘点与范围冻结](./执行/01-P0-现状盘点与范围冻结.md)。
+- 尚未开始实际改写，下一步进入 P1（公共最小件与协议核对）。
 
 ## 3. 不可变约束
 
