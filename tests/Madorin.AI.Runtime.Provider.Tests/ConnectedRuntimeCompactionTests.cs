@@ -119,7 +119,7 @@ public sealed class ConnectedRuntimeCompactionTests(TestContext testContext)
             StringAssert.Contains(http.Requests[^1].Body, "retained-summary-fact");
             Assert.IsFalse(http.Requests[^1].Body.Contains("original-history-marker", StringComparison.Ordinal));
             using var resumedBody = JsonDocument.Parse(http.Requests[^1].Body);
-            Assert.AreEqual(512, resumedBody.RootElement.GetProperty("max_completion_tokens").GetInt32());
+            AssertMaxOutputTokens(resumedBody.RootElement, 512);
             Assert.AreEqual(2, summaryCalls);
             // 摘要请求经 Worker 进程到达 HTTP 层时必须是非流式；普通对话轮次仍是流式。
             Assert.AreEqual(0, streamingSummaryCalls);
@@ -345,7 +345,18 @@ public sealed class ConnectedRuntimeCompactionTests(TestContext testContext)
             StringAssert.Contains(body, $"incremental-turn-{previous}");
         }
         using var json = JsonDocument.Parse(body);
-        Assert.AreEqual(512, json.RootElement.GetProperty("max_completion_tokens").GetInt32());
+        AssertMaxOutputTokens(json.RootElement, 512);
+    }
+
+    private static void AssertMaxOutputTokens(JsonElement root, int expected)
+    {
+        if (root.TryGetProperty("max_tokens", out var maxTokens))
+        {
+            Assert.AreEqual(expected, maxTokens.GetInt32());
+            return;
+        }
+
+        Assert.AreEqual(expected, root.GetProperty("max_completion_tokens").GetInt32());
     }
 
     /// <summary>按 OpenAI Chat Completions 约定判断请求是否要求流式响应。</summary>

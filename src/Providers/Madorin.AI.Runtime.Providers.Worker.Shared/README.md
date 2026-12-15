@@ -17,6 +17,11 @@
 | `ChatCompletionsRequestBuilder.cs` | 将 Runtime 请求直接搬运为 Chat Completions JSON（消息、工具、附件、控制项、结构化输出），并执行历史/能力边界校验 |
 | `ChatCompletionsClient.cs` | Chat Completions HTTP 调用（含 Azure deployment 端点与 `api-key` 认证）、SSE/非流式响应、工具/推理/usage/音频输出与错误归一 |
 | `ChatCompletionsWorkerHost.cs` | 7 个 Chat Completions 系列 Worker 共用的启动、slug 校验、会话、能力错误映射与请求准备编排 |
+| `ResponsesProfile.cs` | OpenAI Responses Worker 的 slug、协议、默认基址、认证默认值与 `hello.ok` 能力声明 |
+| `ResponsesRequestBuilder.cs` | 将 Runtime 请求直接搬运为 Responses `input`、工具、附件、reasoning、结构化输出与请求控制，并校验历史/能力边界 |
+| `ResponsesReasoningStore.cs` | 按 Provider 与 reasoning 文本缓存 Responses 加密签名，供同进程后续调用回传 |
+| `ResponsesClient.cs` | Responses HTTP 调用、SSE/非流式事件投影、工具/推理/usage/图片输出与错误归一 |
+| `ResponsesWorkerHost.cs` | OpenAI Responses Worker 的启动、slug 校验、会话、请求准备、投影调整与错误映射编排 |
 
 Worker 工程在 `.csproj` 中链接这些文件，例如：
 
@@ -25,3 +30,5 @@ Worker 工程在 `.csproj` 中链接这些文件，例如：
   <Compile Include="..\Madorin.AI.Runtime.Providers.Worker.Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
 </ItemGroup>
 ```
+
+当前 Chat Completions 系列共 7 个 Worker（OpenAI Compatible、Ollama、GLM、Kimi、Aliyun、Azure OpenAI、Gemini）；OpenAI Worker 独立走 Responses 路径并复用 `ResponsesWorkerHost`。

@@ -41,21 +41,29 @@ public sealed class SkillsCatalogTests
             [new SkillSourceDescriptor("host", SkillSourceKind.Directory, host)]);
         var first = await service.InitializeAsync();
 
-        Assert.AreEqual("workspace", first.Skills.Single().SourceId);
+        Assert.AreEqual(
+            "workspace",
+            first.Skills.Single(static skill => skill.Name == "demo").SourceId);
         var firstBody = await File.ReadAllTextAsync(
-            Path.Combine(first.Skills.Single().MaterializedPath, "SKILL.md"));
+            Path.Combine(
+                first.Skills.Single(static skill => skill.Name == "demo").MaterializedPath,
+                "SKILL.md"));
         StringAssert.Contains(firstBody, "workspace");
         StringAssert.Contains(firstBody, "one");
 
-        var oldPath = first.Skills.Single().MaterializedPath;
+        var oldPath = first.Skills.Single(static skill => skill.Name == "demo").MaterializedPath;
         WriteSkill(Path.Combine(workspace, ".madorin", "skills"), "demo", "workspace", "changed");
         var second = await service.RefreshAsync();
 
         Assert.AreNotEqual(first.Version, second.Version);
-        Assert.AreNotEqual(oldPath, second.Skills.Single().MaterializedPath);
+        Assert.AreNotEqual(
+            oldPath,
+            second.Skills.Single(static skill => skill.Name == "demo").MaterializedPath);
         StringAssert.Contains(await File.ReadAllTextAsync(Path.Combine(oldPath, "SKILL.md")), "one");
         StringAssert.Contains(await File.ReadAllTextAsync(
-            Path.Combine(second.Skills.Single().MaterializedPath, "SKILL.md")), "changed");
+            Path.Combine(
+                second.Skills.Single(static skill => skill.Name == "demo").MaterializedPath,
+                "SKILL.md")), "changed");
     }
 
     [TestMethod]

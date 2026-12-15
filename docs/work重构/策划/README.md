@@ -1,6 +1,6 @@
 # Worker 重构范围与方案
 
-> 文档状态：执行中（P2、P3 源码改写完成，真实测试待 P6） · 最近更新：2026-12-15
+> 文档状态：执行中（P0–P4 源码改写完成，真实测试待 P6） · 最近更新：2026-12-15
 
 ## 1. 改写对象
 
@@ -49,6 +49,8 @@ P1 已定稿：OpenAI Worker 只搬运 Responses API，Chat Completions 渠道�
 P2 已落地 OpenAI Compatible、Ollama、GLM 的共享 Chat Completions 搬运器、并发帧会话与离线回归测试，详见 [P2 第 1 批 OpenAI 兼容 Worker](../执行/03-P2-第1批OpenAI兼容Worker.md)。真实 Provider 冒烟、渠道字段复核与 AOT 体积仍按原计划在 P6 验证。
 
 P3 已落地 Kimi、Aliyun、Azure OpenAI、Gemini 的零依赖改写，扩展共享搬运器的专用兼容字段、Azure deployment 端点与历史/能力边界，详见 [P3 第 2 批专用兼容 Worker](../执行/04-P3-第2批专用兼容Worker.md)。真实 Provider 冒烟、模型目录路径复核与 AOT 体积仍在 P6 收口。
+
+P4 已落地 OpenAI Worker 的 Responses API 零依赖搬运器，覆盖流式/非流式、reasoning 加密签名回传、工具调用、附件、图片输出、usage 与请求控制，详见 [P4 第 3 批 OpenAI Worker](../执行/05-P4-第3批OpenAI%20Worker.md)。真实 Provider 冒烟、Responses 端点复核与 AOT 体积仍在 P6 收口。
 
 ## 5. 风险控制
 

@@ -217,12 +217,14 @@ public sealed class StandaloneProviderFactoryTests
         var headerName = kind switch
         {
             ProviderAdapterKind.Anthropic => "x-api-key",
+            ProviderAdapterKind.OpenAI => "X-Provider-Key",
             ProviderAdapterKind.OpenAICompatible => "X-Provider-Key",
             _ => "Authorization"
         };
         var expected = kind switch
         {
             ProviderAdapterKind.Anthropic => ProviderAdapterTestFactory.ApiKey,
+            ProviderAdapterKind.OpenAI => $"Token {ProviderAdapterTestFactory.ApiKey}",
             ProviderAdapterKind.OpenAICompatible => $"Token {ProviderAdapterTestFactory.ApiKey}",
             _ => $"Bearer {ProviderAdapterTestFactory.ApiKey}"
         };
