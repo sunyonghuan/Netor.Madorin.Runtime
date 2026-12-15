@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.Json;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
+namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 
 /// <summary>
 /// 用 Utf8JsonReader 顺序扫描帧体，只提取 Worker 必需的字段，不构建对象树。

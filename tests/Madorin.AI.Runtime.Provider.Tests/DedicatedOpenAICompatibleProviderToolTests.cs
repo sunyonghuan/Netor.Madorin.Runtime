@@ -1,7 +1,6 @@
 using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Providers.Abstractions;
-using Madorin.AI.Runtime.Providers.DeepSeek;
 using Madorin.AI.Runtime.Providers.Kimi;
 using Madorin.AI.Runtime.Tools.Abstractions;
 
@@ -16,7 +15,6 @@ public sealed class DedicatedOpenAICompatibleProviderToolTests
     public TestContext TestContext { get; set; }
 
     [TestMethod]
-    [DataRow(DedicatedProviderKind.DeepSeek)]
     [DataRow(DedicatedProviderKind.Kimi)]
     [Timeout(10_000, CooperativeCancellation = true)]
     public async Task CompleteStreamingAsync_ToolsAreDeclaredAndToolCallsAreMapped(
@@ -61,7 +59,6 @@ public sealed class DedicatedOpenAICompatibleProviderToolTests
     }
 
     [TestMethod]
-    [DataRow(DedicatedProviderKind.DeepSeek)]
     [DataRow(DedicatedProviderKind.Kimi)]
     [Timeout(10_000, CooperativeCancellation = true)]
     public async Task CompleteStreamingAsync_ToolHistory_ForwardsCallAndResult(
@@ -127,7 +124,6 @@ public sealed class DedicatedOpenAICompatibleProviderToolTests
     }
 
     [TestMethod]
-    [DataRow(DedicatedProviderKind.DeepSeek)]
     [DataRow(DedicatedProviderKind.Kimi)]
     [Timeout(10_000, CooperativeCancellation = true)]
     public async Task CompleteStreamingAsync_InvalidDisplayName_UsesProviderSafeToolName(
@@ -199,10 +195,6 @@ public sealed class DedicatedOpenAICompatibleProviderToolTests
         var endpoint = $"{baseAddress.AbsoluteUri.TrimEnd('/')}/v1";
         IRuntimeProviderAdapter adapter = kind switch
         {
-            DedicatedProviderKind.DeepSeek => new DeepSeekProviderAdapter(
-                endpoint,
-                ProviderAdapterTestFactory.ApiKey,
-                models: models),
             DedicatedProviderKind.Kimi => new KimiProviderAdapter(
                 ProviderAdapterTestFactory.ApiKey,
                 endpoint,
@@ -216,6 +208,5 @@ public sealed class DedicatedOpenAICompatibleProviderToolTests
 
 public enum DedicatedProviderKind
 {
-    DeepSeek,
     Kimi
 }

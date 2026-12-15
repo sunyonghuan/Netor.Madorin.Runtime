@@ -4,7 +4,6 @@ using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Providers.Aliyun;
 using Madorin.AI.Runtime.Providers.Anthropic;
-using Madorin.AI.Runtime.Providers.DeepSeek;
 using Madorin.AI.Runtime.Providers.Kimi;
 using Madorin.AI.Runtime.Providers.OpenAI;
 using Madorin.AI.Runtime.Tools.Builtin;
@@ -19,8 +18,6 @@ public sealed class LiveAttachmentProviderTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
-    [DataRow("deepseek", false)]
-    [DataRow("deepseek", true)]
     [DataRow("magpie-openai", false)]
     [DataRow("magpie-openai", true)]
     [DataRow("magpie-anthropic", false)]
@@ -58,7 +55,6 @@ public sealed class LiveAttachmentProviderTests
             "magpie-anthropic" => "group/auto-claude-opus-4-8",
             "axis-code(gpt)" => "gpt-5.6-sol",
             "axis-code(Anthropic)" => "claude-opus-4-6",
-            "deepseek" => "deepseek-v4-flash",
             "Aliyun" => "qwen3.8-max",
             "Kimi" => "kimi-k3.1-pro",
             _ => entry.GetProperty("models")[0].GetString()!
@@ -90,7 +86,7 @@ public sealed class LiveAttachmentProviderTests
         ProviderModel[] models = [new(model, model, Capabilities: new(Streaming: true, Reasoning: true))];
         using var http = new InspectingHttpFactory(bytes);
         // 独立 Chat Adapter 无 HTTP 注入点；测试 relay 保持路径/正文不变，只转发到配置端点。
-        await using var relay = protocol is "DeepSeek" or "Kimi"
+        await using var relay = protocol is "Kimi"
             ? await LiveAttachmentHttpRelay.StartAsync(new Uri(baseUrl), http.Handler.Inspect,
                 TestContext.CancellationToken) : null;
         baseUrl = relay?.AdapterBaseUrl ?? baseUrl;
@@ -151,7 +147,6 @@ public sealed class LiveAttachmentProviderTests
         {
             "OpenAI" => new OpenAIProviderAdapter(name, key, baseUrl, http, models, resolver),
             "Anthropic" => new AnthropicProviderAdapter(name, key, baseUrl, http, models, resolver),
-            "DeepSeek" => new DeepSeekProviderAdapter(baseUrl, key, models: models, providerId: name, blobResolver: resolver),
             "Kimi" => new KimiProviderAdapter(key, baseUrl, models: models, providerId: name, blobResolver: resolver),
             "Aliyun" => new AliyunProviderAdapter(new AliyunProviderOptions(name, key, baseUrl,
                 Capabilities: new(Streaming: true, Reasoning: true), Models: models), http, resolver),

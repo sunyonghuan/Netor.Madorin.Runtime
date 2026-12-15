@@ -21,7 +21,6 @@ public sealed class WorkerBlobOutputTests
     [DataRow("GLM", 64 * 1024 * 1024)]
     [DataRow("Ollama", 64 * 1024 * 1024)]
     [DataRow("Kimi", 64 * 1024 * 1024)]
-    [DataRow("DeepSeek", 64 * 1024 * 1024)]
     [DataRow("OpenAI Compatible", 300_006)]
     [Timeout(30_000, CooperativeCancellation = true)]
     public async Task ChatWorkers_StoreReturnedAudioViaBoundedChunks(string protocol, int maximumBytes)

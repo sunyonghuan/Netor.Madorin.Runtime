@@ -3,7 +3,6 @@ using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Providers.Aliyun;
-using Madorin.AI.Runtime.Providers.DeepSeek;
 using Madorin.AI.Runtime.Providers.Kimi;
 
 namespace Madorin.AI.Runtime.Provider.Tests;
@@ -21,7 +20,6 @@ public sealed class ProviderMediaAttachmentTests
     [DataRow("OpenAICompatible", false)]
     [DataRow("OpenAICompatible", true)]
     [DataRow("Kimi", false)]
-    [DataRow("DeepSeek", false)]
     public async Task Pdf_UsesNativeDocumentPartAndUnchangedBytes(string provider, bool toolResult)
     {
         var bytes = RandomNumberGenerator.GetBytes(1203);
@@ -48,7 +46,6 @@ public sealed class ProviderMediaAttachmentTests
     [DataRow("OpenAICompatible", "audio/wav", "wav", false)]
     [DataRow("OpenAICompatible", "audio/mpeg", "mp3", true)]
     [DataRow("Kimi", "audio/wav", "wav", false)]
-    [DataRow("DeepSeek", "audio/mpeg", "mp3", false)]
     public async Task ChatAudio_UsesInputAudioPart(string provider, string mime, string format, bool toolResult)
     {
         var bytes = RandomNumberGenerator.GetBytes(1037);
@@ -165,7 +162,6 @@ public sealed class ProviderMediaAttachmentTests
         return provider switch
         {
             "Kimi" => new(new KimiProviderAdapter("test", endpoint, models: models, blobResolver: resolver)),
-            "DeepSeek" => new(new DeepSeekProviderAdapter(endpoint, "test", models: models, blobResolver: resolver)),
             _ => ProviderAdapterTestFactory.Create(Kind(provider), address,
                 ProviderAdapterTestFactory.CreateCapabilities(vision: false, files: false), resolver)
         };

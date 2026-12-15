@@ -3,7 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
+namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 
 /// <summary>
 /// 直接按 Chat Completions 协议调用 DeepSeek，并逐行搬运 SSE 响应。

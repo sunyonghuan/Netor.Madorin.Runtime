@@ -2,7 +2,6 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Providers.Abstractions;
-using Madorin.AI.Runtime.Providers.DeepSeek;
 using Madorin.AI.Runtime.Providers.Kimi;
 using Microsoft.Extensions.AI;
 
@@ -19,7 +18,6 @@ public sealed class ToolAttachmentRequestTests
     [DataRow("Anthropic")]
     [DataRow("OpenAICompatible")]
     [DataRow("Kimi")]
-    [DataRow("DeepSeek")]
     public async Task ToolImages_ReachNativePartsWithCallIdsAndUnchangedHistory(string provider)
     {
         var kind = provider == "OpenAI" ? ProviderAdapterKind.OpenAI
@@ -126,8 +124,6 @@ public sealed class ToolAttachmentRequestTests
         {
             "Kimi" => new(new KimiProviderAdapter(ProviderAdapterTestFactory.ApiKey, endpoint,
                 models: models, blobResolver: resolver)),
-            "DeepSeek" => new(new DeepSeekProviderAdapter(endpoint, ProviderAdapterTestFactory.ApiKey,
-                models: models, blobResolver: resolver)),
             _ => ProviderAdapterTestFactory.Create(kind, address, capabilities, resolver)
         };
     }
@@ -137,7 +133,6 @@ public sealed class ToolAttachmentRequestTests
     [DataRow("Anthropic")]
     [DataRow("OpenAICompatible")]
     [DataRow("Kimi")]
-    [DataRow("DeepSeek")]
     public async Task InvalidToolBlob_IsReportedBeforeSendingHttp(string provider)
     {
         var kind = provider == "OpenAI" ? ProviderAdapterKind.OpenAI
@@ -166,7 +161,6 @@ public sealed class ToolAttachmentRequestTests
     [DataRow("Anthropic")]
     [DataRow("OpenAICompatible")]
     [DataRow("Kimi")]
-    [DataRow("DeepSeek")]
     public async Task UnsupportedToolMedia_ReportsMissingCodecWithoutSendingReference(string provider)
     {
         var kind = provider == "OpenAI" ? ProviderAdapterKind.OpenAI
@@ -241,7 +235,6 @@ public sealed class ToolAttachmentRequestTests
 
     [TestMethod]
     [DataRow("Kimi")]
-    [DataRow("DeepSeek")]
     public async Task DedicatedTopLevelImage_UsesImageUrlWithoutLocalCapabilityBlock(string provider)
     {
         var bytes = RandomNumberGenerator.GetBytes(32);
@@ -268,7 +261,6 @@ public sealed class ToolAttachmentRequestTests
     [DataRow("Anthropic")]
     [DataRow("OpenAICompatible")]
     [DataRow("Kimi")]
-    [DataRow("DeepSeek")]
     public async Task ToolReadCancellation_StopsAdapterBeforeHttp(string provider)
     {
         var kind = provider == "OpenAI" ? ProviderAdapterKind.OpenAI
@@ -343,7 +335,6 @@ public sealed class ToolAttachmentRequestTests
     [DataRow("Anthropic")]
     [DataRow("OpenAICompatible")]
     [DataRow("Kimi")]
-    [DataRow("DeepSeek")]
     [DoNotParallelize]
     public async Task LargeToolImage_RecordsSdkBufferingSample(string provider)
     {

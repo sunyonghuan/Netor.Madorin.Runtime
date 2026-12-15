@@ -3,7 +3,6 @@ using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Providers.Aliyun;
 using Madorin.AI.Runtime.Providers.Anthropic;
 using Madorin.AI.Runtime.Providers.AzureOpenAI;
-using Madorin.AI.Runtime.Providers.DeepSeek;
 using Madorin.AI.Runtime.Providers.Gemini;
 using Madorin.AI.Runtime.Providers.GLM;
 using Madorin.AI.Runtime.Providers.Kimi;
@@ -55,7 +54,6 @@ public sealed class ProviderSkillsPipelineTests
     [DataRow(SkillsPipelineProvider.OpenAI)]
     [DataRow(SkillsPipelineProvider.Anthropic)]
     [DataRow(SkillsPipelineProvider.OpenAICompatible)]
-    [DataRow(SkillsPipelineProvider.DeepSeek)]
     [DataRow(SkillsPipelineProvider.Kimi)]
     [DataRow(SkillsPipelineProvider.Aliyun)]
     [DataRow(SkillsPipelineProvider.AzureOpenAI)]
@@ -143,10 +141,6 @@ public sealed class ProviderSkillsPipelineTests
                     Models: models),
                 new HttpClient(),
                 disposeHttpClient: true),
-            SkillsPipelineProvider.DeepSeek => new DeepSeekProviderAdapter(
-                endpoint,
-                ProviderAdapterTestFactory.ApiKey,
-                models: models),
             SkillsPipelineProvider.Kimi => new KimiProviderAdapter(
                 ProviderAdapterTestFactory.ApiKey,
                 endpoint,
@@ -192,7 +186,6 @@ public enum SkillsPipelineProvider
     OpenAI,
     Anthropic,
     OpenAICompatible,
-    DeepSeek,
     Kimi,
     Aliyun,
     AzureOpenAI,

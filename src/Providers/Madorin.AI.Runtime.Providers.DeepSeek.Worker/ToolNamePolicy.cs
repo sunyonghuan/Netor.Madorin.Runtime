@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
+namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 
 /// <summary>
 /// 把 Runtime 工具名映射为模型可接受的函数名，并在响应中还原为工具 ID。

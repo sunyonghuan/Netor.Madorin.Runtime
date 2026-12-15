@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.Json;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
+namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 
 /// <summary>
 /// 把 Runtime 格式的请求搬运成 DeepSeek Chat Completions 请求体。

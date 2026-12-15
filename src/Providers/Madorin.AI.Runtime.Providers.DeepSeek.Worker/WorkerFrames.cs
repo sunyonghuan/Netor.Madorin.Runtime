@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 
-namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker.Lite;
+namespace Madorin.AI.Runtime.Providers.DeepSeek.Worker;
 
 /// <summary>帧类型判别值，与宿主 ProviderWorkerFrames 的 type 字段保持一致。</summary>
 internal static class FrameTypes

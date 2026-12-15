@@ -22,7 +22,6 @@
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.Aliyun/Madorin.AI.Runtime.Providers.Aliyun.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.Anthropic/Madorin.AI.Runtime.Providers.Anthropic.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.AzureOpenAI/Madorin.AI.Runtime.Providers.AzureOpenAI.csproj" />
-    <Project Path="src/Providers/Madorin.AI.Runtime.Providers.DeepSeek/Madorin.AI.Runtime.Providers.DeepSeek.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.Gemini/Madorin.AI.Runtime.Providers.Gemini.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.GLM/Madorin.AI.Runtime.Providers.GLM.csproj" />
     <Project Path="src/Providers/Madorin.AI.Runtime.Providers.Kimi/Madorin.AI.Runtime.Providers.Kimi.csproj" />
