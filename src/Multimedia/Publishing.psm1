@@ -103,7 +103,8 @@ function Read-MultimediaProject([string]$Directory) {
     if ($versions.Count -ne 1 -or $versions[0] -cnotmatch '^\d+\.\d+\.\d+$' -or $contracts.Count -ne 1 -or $contracts[0] -cnotmatch '^\d+\.\d+$') {
         throw 'CLI project must declare unconditional Version (x.y.z) and SkillContractVersion (x.y).'
     }
-    if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) { throw "Project release script not found: $entry" }
+    # 缺少项目发布脚本时不在此处失败：由调度器在 list 提示、在 publish/all 时逐项告警并跳过，避免中断其他项目。
+    $hasPublishScript = Test-Path -LiteralPath $entry -PathType Leaf
     if ($manifest.platforms -isnot [array] -or $manifest.platforms.Count -eq 0) { throw 'platforms must be a non-empty JSON array.' }
     foreach ($rid in $manifest.platforms) {
         if ($rid -isnot [string] -or $rid -cnotin $script:SupportedRids) { throw "Unsupported project RID: $rid" }
@@ -117,6 +118,7 @@ function Read-MultimediaProject([string]$Directory) {
         Platforms = @($manifest.platforms)
         Directory = $Directory
         PublishScript = $entry
+        HasPublishScript = $hasPublishScript
         Version = $versions[0]
         ContractVersion = $contracts[0]
     }

@@ -76,6 +76,21 @@ try {
     Write-FixtureFile (Join-Path $templateDirectory 'publish.json') '{}'
     Assert-Equal 'template excluded; two projects discovered' 2 @(Get-MultimediaProjects $fixtureSource).Count
     Assert-Equal 'list includes skill' $true ((& $entry list | Out-String).Contains('skill-fixture-one-image'))
+    $hintMessage = ''
+    try { & $entry FixtureOne } catch { $hintMessage = $_.Exception.Message }
+    Assert-Equal 'bare project name suggests the publish command' $true $hintMessage.Contains('publish FixtureOne')
+    # 缺少 publish.ps1 的项目仍被自动发现，list 提示缺失但不中断。
+    $twoPublishScript = Join-Path $two 'publish.ps1'
+    $twoScriptBackup = [IO.File]::ReadAllText($twoPublishScript)
+    Remove-Item -LiteralPath $twoPublishScript
+    $discovered = @(Get-MultimediaProjects $fixtureSource)
+    Assert-Equal 'missing publish script still discovered' 2 $discovered.Count
+    Assert-Equal 'missing publish script flagged' $false ($discovered | Where-Object { $_.Name -eq 'FixtureTwo' }).HasPublishScript
+    $listOutput = (& $entry list 2>&1 | Out-String)
+    Assert-Equal 'list reports missing publish script' $true $listOutput.Contains('missing')
+    Assert-Equal 'list names the missing-script project' $true $listOutput.Contains('FixtureTwo')
+    Assert-Throws 'publish missing-script project reports no publishable projects' { & $entry publish FixtureTwo -Rid $hostRid }
+    [IO.File]::WriteAllText($twoPublishScript, $twoScriptBackup, $utf8)
     $manifestPath = Join-Path $one 'publish.json'
     $originalManifest = [IO.File]::ReadAllText($manifestPath)
     Write-FixtureFile (Join-Path $one 'Fixture.csproj') "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><OutputType>Library</OutputType><AssemblyName>skill-fixture-one-image</AssemblyName></PropertyGroup></Project>"

@@ -8,7 +8,7 @@
 | Requests/ | 文件/argv 合并、校验、转换、附件与任务上下文。 |
 | Provider/ | multipart 提交、查询、下载、远端状态与错误。 |
 | Metadata/ | 离线协议能力、参数、Schema；模型目录通过 API 获取。 |
-| skill/ | 技能说明、协议引用、公共请求 Schema、调用脚本。 |
+| skill/ | 目前仅有公共请求 Schema；技能说明、协议引用和调用脚本待补齐。 |
 | tools/<RID>/ | 正式发布前放置经许可核对的 ffmpeg/ffprobe；不提交临时下载二进制。 |
 
 共享命令、文件、路径、取消、超时和产物生命周期复用 Multimedia.Core。视频下载由 ffprobe 检查实际媒体信息，再由 ffmpeg 完整解码验证；Debug 可使用 PATH 中工具，Release 只允许使用随技能包打包的工具。正式发布要求每个目标 RID 提供经许可核对的 ffmpeg、ffprobe 和 `LICENSE.txt`；仓库目前不携带这些第三方二进制，因此发布会明确失败，不能以系统工具代替。
