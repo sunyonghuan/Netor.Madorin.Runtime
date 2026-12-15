@@ -43,6 +43,28 @@ public sealed class ProviderWorkerCrashFuseTests
         Assert.IsFalse(fuse.IsFused);
     }
 
+    [TestMethod]
+    public void Fused_AfterCooldown_AutomaticallyHalfOpens()
+    {
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var fuse = new ProviderWorkerCrashFuse(clock);
+
+        Assert.IsFalse(fuse.RecordCrash());
+        Assert.IsFalse(fuse.RecordCrash());
+        Assert.IsTrue(fuse.RecordCrash());
+        Assert.IsTrue(fuse.IsFused);
+
+        clock.Advance(TimeSpan.FromSeconds(ProviderWorkerCrashFuse.CooldownSeconds - 1));
+        Assert.IsTrue(fuse.IsFused);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.IsFalse(fuse.IsFused);
+
+        clock.Advance(TimeSpan.FromSeconds(ProviderWorkerCrashFuse.CooldownSeconds));
+        Assert.IsFalse(fuse.RecordCrash());
+        Assert.IsFalse(fuse.IsFused);
+    }
+
     private sealed class ManualTimeProvider : TimeProvider
     {
         private DateTimeOffset _utcNow;

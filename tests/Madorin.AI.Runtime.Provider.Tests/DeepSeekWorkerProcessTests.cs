@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Providers.Abstractions;
@@ -52,6 +53,91 @@ public sealed class DeepSeekWorkerProcessTests
 
     private static string Describe(IReadOnlyList<RuntimeProviderEvent> events) =>
         string.Join(" | ", events.Select(static item => item.GetType().Name));
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task ConcurrentInvoke_DoesNotKillBusyWorker()
+    {
+        await using var server = await FakeProviderServer.StartAsync(
+            _ => ProviderProtocolScripts.SlowText(ProviderAdapterKind.OpenAICompatible, TimeSpan.FromSeconds(8)),
+            TestContext.CancellationToken);
+        await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
+        var adapter = supervisor.CreateAdapter(
+            "DeepSeek",
+            new ProviderConnectionConfig(
+                ProviderId: "deepseek",
+                Protocol: "DeepSeek",
+                BaseUrl: server.BaseAddress.AbsoluteUri.TrimEnd('/'),
+                ApiKey: "test-key"));
+
+        var first = CollectAsync(adapter, "inv-busy-a", TestContext.CancellationToken);
+        await Task.Delay(500, TestContext.CancellationToken);
+        var second = CollectAsync(adapter, "inv-busy-b", TestContext.CancellationToken);
+
+        var completed = await Task.WhenAll(first, second).ConfigureAwait(false);
+
+        Assert.IsFalse(completed[0].OfType<InvocationFailedProviderEvent>().Any(), Describe(completed[0]));
+        Assert.IsFalse(completed[1].OfType<InvocationFailedProviderEvent>().Any(), Describe(completed[1]));
+        Assert.IsTrue(supervisor.TryGetProcess("deepseek", out var worker));
+        Assert.IsFalse(worker.IsFused);
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Cancel_DuringStreaming_StopsInvocationImmediately()
+    {
+        await using var server = await FakeProviderServer.StartAsync(
+            _ => ProviderProtocolScripts.DelayedText(ProviderAdapterKind.OpenAICompatible, TimeSpan.FromSeconds(20)),
+            TestContext.CancellationToken);
+        await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
+        var adapter = supervisor.CreateAdapter(
+            "DeepSeek",
+            new ProviderConnectionConfig(
+                ProviderId: "deepseek",
+ Protocol: "DeepSeek",
+                BaseUrl: server.BaseAddress.AbsoluteUri.TrimEnd('/'),
+                ApiKey: "test-key"));
+
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var collect = CollectAsync(adapter, "inv-cancel-1", cancellation.Token);
+        await Task.Delay(500, TestContext.CancellationToken);
+        cancellation.Cancel();
+
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            await collect.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        stopwatch.Stop();
+        Assert.IsLessThan(TimeSpan.FromSeconds(5), stopwatch.Elapsed);
+    }
+
+    private static async Task<List<RuntimeProviderEvent>> CollectAsync(
+        IRuntimeProviderAdapter adapter,
+        string invocationId,
+        CancellationToken ct)
+    {
+        var events = new List<RuntimeProviderEvent>();
+        await foreach (var providerEvent in adapter.CompleteStreamingAsync(
+                           CreateRequest(invocationId), ct).WithCancellation(ct))
+        {
+            events.Add(providerEvent);
+        }
+
+        return events;
+    }
+
+    private static RuntimeProviderRequest CreateRequest(string invocationId) =>
+        new(
+            invocationId,
+            "agent-concurrent",
+            "deepseek",
+            "deepseek-v4-pro",
+            [new RuntimeProviderMessage(RuntimeProviderRoles.User, [new TextContentBlock("hello")])]);
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]

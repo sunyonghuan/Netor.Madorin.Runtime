@@ -21,9 +21,13 @@ public sealed partial class ProviderWorkerProcess
                 throw CreateFusedException();
             }
 
-            if (_process is { HasExited: false } && await TryPingAsync(cancellationToken).ConfigureAwait(false))
+            if (_process is { HasExited: false })
             {
-                return;
+                // 在途调用期间 Worker 不响应 Ping 属于正常忙碌，只有空闲时才用 Ping 判断存活。
+                if (!_invokes.IsEmpty || await TryPingAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
             }
 
             if (_process is not null)
