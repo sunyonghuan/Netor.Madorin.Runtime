@@ -985,13 +985,16 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
             Assert.AreEqual("db migrate", document.RootElement.GetProperty("data").GetProperty("command").GetString());
             Assert.AreEqual("dry-run", document.RootElement.GetProperty("data").GetProperty("status").GetString());
             Assert.AreEqual(15, document.RootElement.GetProperty("data").GetProperty("fromVersion").GetInt32());
-            Assert.AreEqual(20, document.RootElement.GetProperty("data").GetProperty("targetVersion").GetInt32());
+            Assert.AreEqual(
+                SqliteSchema.CurrentVersion,
+                document.RootElement.GetProperty("data").GetProperty("targetVersion").GetInt32());
             var pendingVersions = document.RootElement.GetProperty("data").GetProperty("pendingVersions")
                 .EnumerateArray()
                 .Select(static value => value.GetInt32())
                 .ToArray();
-            Assert.HasCount(5, pendingVersions);
+            Assert.HasCount(SqliteSchema.CurrentVersion - 15, pendingVersions);
             Assert.AreEqual(16, pendingVersions[0]);
+            Assert.AreEqual(SqliteSchema.CurrentVersion, pendingVersions[^1]);
             Assert.AreEqual(JsonValueKind.Null, document.RootElement.GetProperty("data").GetProperty("backupPath").ValueKind);
             AssertTreeEqual(before, await CaptureTreeAsync(fixture.Root));
         }
@@ -1259,8 +1262,12 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
             Assert.AreEqual(ExitCodes.Success, exitCode, output.ToString());
             using var document = JsonDocument.Parse(output.ToString());
             Assert.AreEqual("up-to-date", document.RootElement.GetProperty("data").GetProperty("status").GetString());
-            Assert.AreEqual(20, document.RootElement.GetProperty("data").GetProperty("fromVersion").GetInt32());
-            Assert.AreEqual(20, document.RootElement.GetProperty("data").GetProperty("targetVersion").GetInt32());
+            Assert.AreEqual(
+                SqliteSchema.CurrentVersion,
+                document.RootElement.GetProperty("data").GetProperty("fromVersion").GetInt32());
+            Assert.AreEqual(
+                SqliteSchema.CurrentVersion,
+                document.RootElement.GetProperty("data").GetProperty("targetVersion").GetInt32());
             Assert.IsEmpty(document.RootElement.GetProperty("data").GetProperty("appliedVersions").EnumerateArray());
             Assert.AreEqual(JsonValueKind.Null, document.RootElement.GetProperty("data").GetProperty("backupPath").ValueKind);
             Assert.IsFalse(Directory.Exists(Path.Combine(fixture.DataDirectory, "backups")));
@@ -1274,7 +1281,7 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
     [TestMethod]
     [DataRow(-1)]
     [DataRow(15)]
-    [DataRow(21)]
+    [DataRow(22)]
     public async Task DbMigrate_InvalidTarget_ReturnsInvalidArgumentsWithoutWriting(int targetVersion)
     {
         var fixture = await CreateFixtureAsync();
