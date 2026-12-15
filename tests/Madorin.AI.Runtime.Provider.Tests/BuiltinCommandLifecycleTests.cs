@@ -83,12 +83,12 @@ public sealed class BuiltinCommandLifecycleTests
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
-    public async Task Command_OutputBudgetExhausted_TerminatesProcessAndMarksTruncated()
+    public async Task Command_OutputBudgetExhausted_DrainsAndMarksTruncated()
     {
-        // 持续输出，远超 1 MiB 预算；预算耗尽后进程应被结束，而不是等到自然结束。
+        // 持续输出，远超 1 MiB 预算；预算耗尽后继续丢弃输出并让进程自然结束。
         var script = OperatingSystem.IsWindows()
-            ? "1..100000 | ForEach-Object { Write-Output ('x' * 200) }"
-            : "for i in $(seq 1 100000); do printf '%200s\\n' x; done";
+            ? "1..10000 | ForEach-Object { Write-Output ('x' * 200) }"
+            : "for i in $(seq 1 10000); do printf '%200s\\n' x; done";
         var started = Stopwatch.StartNew();
 
         var result = await ExecuteAsync($$"""{"shell":"{{DefaultShell}}","script":"{{script}}","timeoutMs":30000}""");
@@ -99,7 +99,7 @@ public sealed class BuiltinCommandLifecycleTests
         Assert.IsTrue(
             output.RootElement.GetProperty("stdoutTruncated").GetBoolean()
             || output.RootElement.GetProperty("stderrTruncated").GetBoolean());
-        Assert.AreNotEqual(0, output.RootElement.GetProperty("exitCode").GetInt32());
+        Assert.AreEqual(0, output.RootElement.GetProperty("exitCode").GetInt32());
     }
 
     [TestMethod]
