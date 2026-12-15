@@ -12,6 +12,7 @@ internal static class EventWriter
 {
     // 宿主 ProviderUsageAccuracy.Exact 的枚举值；宿主源生成上下文按数值序列化枚举。
     private const int ExactUsageAccuracy = 2;
+    private const int UnknownUsageAccuracy = 0;
 
     private static readonly JsonWriterOptions Options = new()
     {
@@ -29,6 +30,20 @@ internal static class EventWriter
         {
             writer.WriteString("type", "reasoning_completed");
         }, 0);
+
+    public static byte[] ProjectionAdjusted(
+        string invocationId,
+        string? generation,
+        string code,
+        string extensionNamespace,
+        string extensionName) =>
+        Write(invocationId, generation, static (writer, state) =>
+        {
+            writer.WriteString("type", "projection_adjusted");
+            writer.WriteString("code", state.Code);
+            writer.WriteString("extensionNamespace", state.ExtensionNamespace);
+            writer.WriteString("extensionName", state.ExtensionName);
+        }, (Code: code, ExtensionNamespace: extensionNamespace, ExtensionName: extensionName));
 
     public static byte[] ToolCallDelta(string invocationId, string? generation, string callId, string name, string argumentsDelta) =>
         Write(invocationId, generation, static (writer, state) =>
@@ -56,6 +71,17 @@ internal static class EventWriter
         }, (CallId: callId, ToolId: toolId, Name: name, ArgumentsJson: argumentsJson));
 
     public static byte[] Usage(string invocationId, string? generation, int? inputTokens, int? outputTokens) =>
+        WriteUsage(invocationId, generation, inputTokens, outputTokens, ExactUsageAccuracy);
+
+    public static byte[] UsageUnknown(string invocationId, string? generation) =>
+        WriteUsage(invocationId, generation, inputTokens: null, outputTokens: null, UnknownUsageAccuracy);
+
+    private static byte[] WriteUsage(
+        string invocationId,
+        string? generation,
+        int? inputTokens,
+        int? outputTokens,
+        int accuracy) =>
         Write(invocationId, generation, static (writer, state) =>
         {
             writer.WriteString("type", "usage_updated");
@@ -79,8 +105,8 @@ internal static class EventWriter
                 writer.WriteNullValue();
             }
 
-            writer.WriteNumber("accuracy", ExactUsageAccuracy);
-        }, (InputTokens: inputTokens, OutputTokens: outputTokens));
+            writer.WriteNumber("accuracy", state.Accuracy);
+        }, (InputTokens: inputTokens, OutputTokens: outputTokens, Accuracy: accuracy));
 
     public static byte[] AttachmentCompleted(
         string invocationId,
