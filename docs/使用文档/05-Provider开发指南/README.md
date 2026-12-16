@@ -273,6 +273,12 @@ public enum ProviderCapabilities
 
 Runtime 只会向 Provider 发送其声明支持的能力相关请求。
 
+### 上下文压缩与 Worker 的边界
+
+Expert 模式的上下文压缩（摘要生成、按 token 触发、尾部保留）全部由宿主 Runtime 完成，Worker 不感知 `ContextPolicy`。Runtime 决定压缩时机后，会把摘要请求作为一次独立的 `invoke` 发给摘要模型；对 Worker 而言它与普通对话请求没有区别，不需要实现任何压缩逻辑，也不应缓存或复用会话历史。
+
+摘要请求的 `model` 可能与主模型不同（`summaryProviderId` / `summaryModelId`），此时 Runtime 会使用对应的 Worker；Worker 按请求中的模型原样转发即可，不得根据模型名推断或替换。摘要请求失败时按普通调用错误返回，由 Runtime 决定重试、降级还是中止。
+
 ## 安全要求
 
 ### API Key 保护

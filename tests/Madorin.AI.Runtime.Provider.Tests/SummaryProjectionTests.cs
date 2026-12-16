@@ -159,6 +159,36 @@ public sealed class SummaryProjectionTests
     }
 
     [TestMethod]
+    public void TokenTail_AccumulatesAcrossUnitsAndStopsAtBudget()
+    {
+        using var arguments = JsonDocument.Parse("{}");
+        RuntimeProviderMessage[] Build(int count) => Enumerable.Range(0, count)
+            .SelectMany(index => new RuntimeProviderMessage[]
+            {
+                new("assistant", [new ToolCallContentBlock($"c{index}", "t", "t", arguments.RootElement.Clone())]),
+                new("tool", [new ToolResultContentBlock($"c{index}", "t", true, [new TextContentBlock($"result-{index}")])])
+            }).ToArray();
+        var messages = Build(5);
+        var records = messages.Select((message, index) => new ConversationRecordV1(
+            index.ToString(System.Globalization.CultureInfo.InvariantCulture), index + 1,
+            "inv", "a", message.Role, JsonSerializer.SerializeToElement(message.Content, RuntimeJsonContext.Default.ContentBlockArray),
+            DateTimeOffset.UtcNow)).ToArray();
+        var source = new ConversationCompactionSource(records, "hash");
+
+        // 预算刚好容纳两个单元时只保留两个，前面的三个单元进入摘要。
+        var twoUnitBudget = Estimate(messages[..4]).InputTokens!.Value + 1;
+        var prefix = SummaryProjectionResolver.GetCompressiblePrefixCountByTokens(source, twoUnitBudget, Estimate);
+        Assert.AreEqual(6, prefix);
+
+        // 预算只够一个单元时仅保留最后一个，前面四个单元进入摘要。
+        var minimalPrefix = SummaryProjectionResolver.GetCompressiblePrefixCountByTokens(source, 1, Estimate);
+        Assert.AreEqual(8, minimalPrefix);
+
+        static ProviderTokenEstimate Estimate(RuntimeProviderMessage[] items) =>
+            ProviderTokenEstimator.Estimate(new RuntimeProviderRequest("e", "a", "p", "m", items));
+    }
+
+    [TestMethod]
     [DataRow(null)]
     [DataRow(0)]
     [DataRow(-1)]

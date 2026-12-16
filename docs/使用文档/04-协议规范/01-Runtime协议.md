@@ -175,6 +175,49 @@ await eventPipeClient.ConnectAsync(timeout: 10000);
 }
 ```
 
+#### Expert 上下文压缩策略
+
+Expert 模式可通过 `selection.modeOptions.contextPolicy` 配置上下文压缩。`0.1.135` 起支持按 token 触发和按 token 保留尾部，原有条数字段继续兼容。
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `strategy` | string | `"TailWindow"` | `"Summary"` 或 `"SummaryCompressed"` 启用摘要压缩；`"TailWindow"` 仅按窗口裁剪 |
+| `triggerTokens` | int? | `null` | 输入估算达到该 token 数即触发压缩 |
+| `triggerRatio` | double? | `0.6` | 未配置 `triggerTokens` 时，按输入上限的比例触发；自动夹紧到 0.01～1.0 |
+| `triggerMessageCount` | int? | `30` | 兼容字段：未覆盖消息达到该条数也触发压缩，与 token 条件任一满足即可 |
+| `tailTokens` | int? | `null` | 压缩后按该 token 预算保留最近的完整工具单元 |
+| `tailRatio` | double? | `0.2` | 未配置 `tailTokens` 时，按输入上限的比例计算尾部预算 |
+| `tailMessageCount` | int? | `null` | 兼容字段：显式配置时优先按条数保留尾部，忽略 token 预算 |
+| `summaryProviderId` / `summaryModelId` | string? | `null` | 指定生成摘要的 Provider 和模型，缺省沿用主模型 |
+| `summaryRequired` | bool | `false` | 摘要失败时是否中止而非降级为完整投影 |
+
+尾部保留按原子单元从最新消息向前累加，工具调用及其结果不会被拆开，且至少保留最后一个单元。一次压缩后，输入需再增长阈值的 10% 才会再次按 token 触发。
+
+```json
+{
+  "mode": "Expert",
+  "selection": {
+    "selectionVersion": 1,
+    "mode": "Expert",
+    "defaultSelection": { "providerId": "my-openai", "modelId": "gpt-4o" },
+    "modeOptions": {
+      "mode": "expert",
+      "agent": {
+        "agentId": "agent",
+        "promptTemplateVersion": "v1",
+        "systemPrompt": "Answer using the conversation facts."
+      },
+      "contextPolicy": {
+        "strategy": "Summary",
+        "triggerRatio": 0.7,
+        "tailTokens": 6000,
+        "summaryModelId": "gpt-4o-mini"
+      }
+    }
+  }
+}
+```
+
 ### 继续已有会话
 
 **方法：`run.existing_session`**

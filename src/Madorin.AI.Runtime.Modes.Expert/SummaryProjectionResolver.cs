@@ -57,6 +57,7 @@ public static class SummaryProjectionResolver
     /// <summary>
     /// 按 token 预算从后往前保留完整的工具单元，返回可压缩的前缀条数。
     /// 至少保留最后一个单元，避免把当前任务整体压进摘要。
+    /// 估算按单元增量累加，避免对长会话重复全量估算。
     /// </summary>
     public static int GetCompressiblePrefixCountByTokens(
         ConversationCompactionSource source,
@@ -68,27 +69,26 @@ public static class SummaryProjectionResolver
         ArgumentOutOfRangeException.ThrowIfNegative(tailTokenBudget);
         var records = source.Records.Select(ToMessage).ToArray();
         var units = ContextProjectionBuilder.BuildAtomicMessageUnits(records);
-        var keptMessages = new List<RuntimeProviderMessage>();
+        var keptMessageCount = 0;
+        var keptTokens = 0L;
         for (var index = units.Count - 1; index >= 0; index--)
         {
             var unitMessages = units[index];
-            var candidate = new RuntimeProviderMessage[keptMessages.Count + unitMessages.Length];
-            unitMessages.CopyTo(candidate, 0);
-            keptMessages.CopyTo(candidate, unitMessages.Length);
-            var tokens = estimator(candidate).InputTokens ?? 0;
-            if (keptMessages.Count > 0 && tokens > tailTokenBudget)
+            var unitTokens = estimator(unitMessages).InputTokens ?? 0;
+            if (keptMessageCount > 0 && keptTokens + unitTokens > tailTokenBudget)
             {
                 break;
             }
 
-            keptMessages.InsertRange(0, unitMessages);
-            if (tokens >= tailTokenBudget)
+            keptMessageCount += unitMessages.Length;
+            keptTokens += unitTokens;
+            if (keptTokens >= tailTokenBudget)
             {
                 break;
             }
         }
 
-        return Math.Max(0, source.Records.Count - keptMessages.Count);
+        return Math.Max(0, source.Records.Count - keptMessageCount);
     }
 
     public static RuntimeProviderMessage[] CreateSummaryInput(

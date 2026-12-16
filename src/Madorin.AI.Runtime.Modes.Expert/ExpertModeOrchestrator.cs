@@ -399,8 +399,10 @@ public sealed partial class ExpertModeOrchestrator(
         var agentPromptHash = ComputePromptHash(baseSystemPrompt);
         var compactionThreshold = contextPolicy.TriggerMessageCount is > 0
             ? contextPolicy.TriggerMessageCount.Value : ExpertContextPolicy.DefaultTriggerMessageCount;
+        var triggerRatio = contextPolicy.TriggerRatio is { } configuredRatio
+            ? Math.Clamp(configuredRatio, 0.01, 1.0) : ExpertContextPolicy.DefaultTriggerRatio;
         var compactionTriggerTokens = contextPolicy.TriggerTokens
-            ?? (int)(tokenLimit * (contextPolicy.TriggerRatio ?? ExpertContextPolicy.DefaultTriggerRatio));
+            ?? (int)(tokenLimit * triggerRatio);
         var providerRequest = new RuntimeProviderRequest(invocationId, expert.Agent.AgentId, providerId, modelId,
             [systemMessage], Tools: tools, MaxTokens: budget.OutputLimit, CancellationToken: ct,
             Skills: CreateSkillsContext(snapshot, runId, sessionId),
@@ -431,6 +433,12 @@ public sealed partial class ExpertModeOrchestrator(
         var projection = prepared.Projection;
         var uncoveredCount = prepared.UncoveredCount;
         var nextCountCheck = prepared.NextCountCheck(compactionThreshold);
+        var compactedAtTokens = 0L;
+        var tokenRecheckIncrement = Math.Max(1, compactionTriggerTokens / 10);
+        if (projection.DroppedMessageCount > 0)
+        {
+            compactedAtTokens = projection.EstimatedTokens;
+        }
         snapshot = snapshot with
         {
             ContextProjection = new ContextProjectionSnapshot(
@@ -999,7 +1007,8 @@ public sealed partial class ExpertModeOrchestrator(
             var continued = await EstimateInputAsync(providerRequest, ct).ConfigureAwait(false);
             var previousCoverage = projection.DroppedMessageCount;
             var exceedsInput = continued.Tokens > tokenLimit || FrameLimit(_provider, providerRequest) is not null;
-            var exceedsTriggerTokens = continued.Tokens >= compactionTriggerTokens;
+            var exceedsTriggerTokens = continued.Tokens >= compactionTriggerTokens
+                && continued.Tokens - compactedAtTokens >= tokenRecheckIncrement;
             if (exceedsInput || (useSummaryStrategy && (uncoveredCount >= nextCountCheck || exceedsTriggerTokens)
                 && Environment.TickCount64 >= prepared.RetryAfter))
             {
@@ -1038,6 +1047,7 @@ public sealed partial class ExpertModeOrchestrator(
                 providerMessages = [systemMessage, .. projection.Messages];
                 providerRequest = providerRequest with { Messages = [.. providerMessages], HistoryMessageCount = providerMessages.Count };
                 continued = (projection.EstimatedTokens, projection.EstimateSource);
+                compactedAtTokens = continued.Tokens;
             }
             if (projection.DroppedMessageCount != previousCoverage)
             {

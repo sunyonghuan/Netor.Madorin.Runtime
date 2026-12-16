@@ -133,6 +133,53 @@ public sealed class ConnectedRuntimeCompactionTests(TestContext testContext)
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
+    [DataRow(1.5)]
+    [DataRow(-0.5)]
+    public async Task TriggerRatio_OutOfRangeIsClamped(double ratio)
+    {
+        var workspace = Path.Combine(Path.GetTempPath(), "madorin-compaction-ratio-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspace);
+        var summaryCalls = 0;
+        await using var http = await FakeProviderServer.StartAsync(request =>
+        {
+            using var body = JsonDocument.Parse(request.Body);
+            var isSummary = body.RootElement.GetProperty("model").GetString() == "summary-model";
+            if (isSummary)
+            {
+                Interlocked.Increment(ref summaryCalls);
+            }
+
+            return TextResponse(isSummary ? Summary : "main response", IsStreamingRequest(body));
+        }, testContext.CancellationToken);
+        var config = new HostProviderConfig("host-provider", "OpenAI Compatible",
+            new Uri(http.BaseAddress, "v1").AbsoluteUri, "test-key", Models: ["chat-model", "summary-model"],
+            ModelDescriptors: [new("chat-model", 32768, 2048), new("summary-model", 16384, 1024)]);
+        try
+        {
+            await using var runtime = await RuntimeFixture.StartAsync(workspace, testContext.CancellationToken);
+            var runId = await runtime.Client.StartNewSessionRunAsync(new NewSessionRunRequest(
+                Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), RuntimeMode.Expert,
+                new NextTurnSelection(1, RuntimeMode.Expert, new DefaultSelection("host-provider", "chat-model"),
+                    new ExpertModeOptions(new AgentRef("agent", "v1", "Answer using the conversation facts."),
+                        contextPolicy: new ExpertContextPolicy(Strategy: "Summary", TailMessageCount: 1,
+                            SummaryProviderId: "host-provider", SummaryModelId: "summary-model",
+                            TriggerRatio: ratio, TriggerMessageCount: 1000),
+                        requestControl: new ExpertRequestControl { MaxTokens = 512 })),
+                [new TextContentBlock("ratio-clamp-marker " + new string('x', 3000))],
+                ProviderConfigs: [config]), testContext.CancellationToken);
+            await ReadRunAsync(runtime.Client, runId, expectedProjection: false, testContext.CancellationToken);
+            // 比例被夹紧到 [0.01, 1.0]；单条消息没有可压缩前缀，两种极端值都不会产生摘要请求。
+            Assert.AreEqual(0, summaryCalls);
+        }
+        finally
+        {
+            await http.DisposeAsync();
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task TokenTrigger_CompactsAutomaticallyWhenInputReachesTriggerTokens()
     {
         var workspace = Path.Combine(Path.GetTempPath(), "madorin-compaction-token-tests", Guid.NewGuid().ToString("N"));

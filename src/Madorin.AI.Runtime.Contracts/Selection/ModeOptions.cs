@@ -28,7 +28,7 @@ public sealed record ExpertContextPolicy(
     /// <summary>摘要模式未配置触发 token 时的默认比例；估算输入达到上下文窗口的该比例即压缩。</summary>
     public const double DefaultTriggerRatio = 0.6;
 
-    /// <summary>摘要模式未配置尾部 token 时的默认比例；压缩后按窗口的该比例保留最近的完整工具单元。</summary>
+    /// <summary>摘要模式未配置尾部 token 时的默认比例；压缩后按窗口的该比例保留最近的完整工具单元，显式配置 <see cref="TailMessageCount"/> 时优先按条数。</summary>
     public const double DefaultTailRatio = 0.2;
 }
 
