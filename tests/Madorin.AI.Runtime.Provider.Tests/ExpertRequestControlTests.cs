@@ -2,6 +2,7 @@ using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Providers.WorkerHost;
+using Madorin.AI.Runtime.Server.ProviderWorkers;
 
 namespace Madorin.AI.Runtime.Provider.Tests;
 
@@ -100,6 +101,65 @@ public sealed class ExpertRequestControlTests(TestContext testContext)
         Assert.ThrowsExactly<ArgumentException>(() => new ExpertRequestControl { TopP = value }.Validate());
         Assert.ThrowsExactly<ArgumentException>(() => new ExpertRequestControl { FrequencyPenalty = value }.Validate());
         Assert.ThrowsExactly<ArgumentException>(() => new ExpertRequestControl { PresencePenalty = value }.Validate());
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(-1)]
+    public void Validate_NonPositiveThinkingBudget_Rejects(int budget)
+    {
+        Assert.ThrowsExactly<ArgumentException>(
+            () => new ExpertRequestControl { EnableThinking = true, ThinkingBudgetTokens = budget }.Validate());
+    }
+
+    [TestMethod]
+    [DataRow(false, null, false)]
+    [DataRow(true, null, true)]
+    [DataRow(true, 2048, true)]
+    [DataRow(true, 100, true)]
+    [DataRow(true, 100_000, true)]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task AnthropicWorker_ThinkingFollowsEnableThinkingAndBudget(
+        bool enableThinking, int? budget, bool expectThinking)
+    {
+        await using var server = await FakeProviderServer.StartAsync(
+            _ => ProviderProtocolScripts.NormalText(ProviderAdapterKind.Anthropic), testContext.CancellationToken);
+        await using var supervisor = new ProviderWorkerSupervisor(AppContext.BaseDirectory);
+        var connection = new ProviderConnectionConfig("control", "Anthropic", server.BaseAddress.AbsoluteUri,
+            "test-secret", Models: [ProviderAdapterTestFactory.ModelId]);
+        var control = CreateControl() with
+        {
+            EnableThinking = enableThinking,
+            MaxTokens = 8_192,
+            ThinkingBudgetTokens = budget
+        };
+
+        var request = ProviderAdapterTestFactory.CreateRequest() with { RequestControl = control };
+        var events = await ProviderAdapterTestFactory.CollectAsync(
+            supervisor.CreateAdapter("Anthropic", connection), request, testContext.CancellationToken);
+        Assert.IsEmpty(events.OfType<InvocationFailedProviderEvent>());
+        using var body = JsonDocument.Parse(Assert.ContainsSingle(server.Requests).Body);
+        var root = body.RootElement;
+        Assert.AreEqual(13, root.GetProperty("top_k").GetInt32());
+        Assert.AreEqual(8_192, root.GetProperty("max_tokens").GetInt32());
+        if (!expectThinking)
+        {
+            Assert.IsFalse(root.TryGetProperty("thinking", out _));
+            Assert.AreEqual(0.75, root.GetProperty("temperature").GetDouble(), 0.000001);
+            return;
+        }
+
+        Assert.AreEqual(1, root.GetProperty("temperature").GetDouble(), 0.000001);
+        var thinking = root.GetProperty("thinking");
+        Assert.AreEqual("enabled", thinking.GetProperty("type").GetString());
+        var expected = budget switch
+        {
+            null => 4_096,
+            100 => 1_024,
+            100_000 => 8_191,
+            _ => budget.Value
+        };
+        Assert.AreEqual(expected, thinking.GetProperty("budget_tokens").GetInt32());
     }
 
     private static ExpertRequestControl CreateControl() => new()

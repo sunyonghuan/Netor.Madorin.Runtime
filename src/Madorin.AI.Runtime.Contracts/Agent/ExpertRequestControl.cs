@@ -91,6 +91,13 @@ public sealed record ExpertRequestControl
     public bool? EnableThinking { get; init; }
 
     /// <summary>
+    /// Thinking budget in tokens when <see cref="EnableThinking"/> is true.
+    /// Providers that require a fixed budget (e.g. Anthropic) clamp it below MaxTokens;
+    /// null = provider default derived from MaxTokens.
+    /// </summary>
+    public int? ThinkingBudgetTokens { get; init; }
+
+    /// <summary>
     /// Presence penalty (-2.0 to 2.0): penalize tokens that have appeared in the conversation.
     /// Positive = encourage new topics, negative = allow repetition.
     /// Null = provider default (typically 0).
@@ -137,6 +144,12 @@ public sealed record ExpertRequestControl
         if (MaxTokens.HasValue && MaxTokens.Value < 1)
         {
             throw new ArgumentException($"MaxTokens must be >= 1, got {MaxTokens.Value}", nameof(MaxTokens));
+        }
+
+        if (ThinkingBudgetTokens.HasValue && ThinkingBudgetTokens.Value < 1)
+        {
+            throw new ArgumentException(
+                $"ThinkingBudgetTokens must be >= 1, got {ThinkingBudgetTokens.Value}", nameof(ThinkingBudgetTokens));
         }
 
         if (Temperature.HasValue && (!double.IsFinite(Temperature.Value) || Temperature.Value < 0.0 || Temperature.Value > 2.0))

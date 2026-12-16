@@ -16,6 +16,9 @@ internal static class AnthropicMessagesRequestBuilder
     private const string ReasoningSignatureNamespace = "provider.anthropic";
     private const string ReasoningSignatureName = "reasoning.signature";
 
+    /// <summary>Anthropic 规定思考预算至少 1024 token。</summary>
+    public const int MinimumThinkingBudgetTokens = 1_024;
+
     public static async Task<byte[]> BuildAsync(
         InvokeContext context,
         AnthropicMessagesProfile profile,
@@ -35,13 +38,13 @@ internal static class AnthropicMessagesRequestBuilder
             writer.WriteStartObject();
             writer.WriteString("model", context.ModelId);
             var system = await WriteMessagesAsync(writer, root, context, blobReader, ct).ConfigureAwait(false);
-            writer.WriteNumber("max_tokens", maxTokens);
             if (system.Length > 0)
             {
                 writer.WriteString("system", system.ToString());
             }
 
-            WriteRequestControl(writer, root);
+            writer.WriteNumber("max_tokens", maxTokens);
+            WriteRequestControl(writer, root, maxTokens);
             WriteTools(writer, root, context.MaxTools);
             writer.WriteBoolean("stream", !context.UseNonStreamingResponse);
             writer.WriteEndObject();
@@ -452,20 +455,41 @@ internal static class AnthropicMessagesRequestBuilder
         writer.WriteEndObject();
     }
 
-    private static void WriteRequestControl(Utf8JsonWriter writer, JsonElement root)
+    /// <summary>
+    /// 写出请求控制项。开启思考时 Anthropic 要求 temperature 固定为 1，且预算必须小于 max_tokens；
+    /// 预算默认取 max_tokens 的一半，并限制在 [MinimumThinkingBudgetTokens, max_tokens - 1]。
+    /// </summary>
+    private static void WriteRequestControl(Utf8JsonWriter writer, JsonElement root, int maxTokens)
     {
         var hasControl = root.TryGetProperty("requestControl", out var control)
             && control.ValueKind == JsonValueKind.Object;
-        if (TryGetNumber(hasControl ? control : default, root, "temperature", out var temperature))
+        var thinkingBudget = ResolveThinkingBudgetTokens(hasControl ? control : default, maxTokens);
+        if (thinkingBudget is null
+            && TryGetNumber(hasControl ? control : default, root, "temperature", out var temperature))
         {
             writer.WritePropertyName("temperature");
             temperature.WriteTo(writer);
+        }
+
+        if (thinkingBudget is { } budget)
+        {
+            writer.WriteNumber("temperature", 1);
+            writer.WriteStartObject("thinking");
+            writer.WriteString("type", "enabled");
+            writer.WriteNumber("budget_tokens", budget);
+            writer.WriteEndObject();
         }
 
         if (TryGetNumber(hasControl ? control : default, root, "topP", out var topP))
         {
             writer.WritePropertyName("top_p");
             topP.WriteTo(writer);
+        }
+
+        if (TryGetNumber(hasControl ? control : default, root, "topK", out var topK))
+        {
+            writer.WritePropertyName("top_k");
+            topK.WriteTo(writer);
         }
 
         if (hasControl
@@ -476,6 +500,26 @@ internal static class AnthropicMessagesRequestBuilder
             writer.WritePropertyName("stop_sequences");
             stops.WriteTo(writer);
         }
+    }
+
+    private static int? ResolveThinkingBudgetTokens(JsonElement control, int maxTokens)
+    {
+        if (control.ValueKind != JsonValueKind.Object
+            || !control.TryGetProperty("enableThinking", out var enabled)
+            || enabled.ValueKind != JsonValueKind.True)
+        {
+            return null;
+        }
+
+        var ceiling = Math.Max(maxTokens - 1, MinimumThinkingBudgetTokens);
+        if (control.TryGetProperty("thinkingBudgetTokens", out var requested)
+            && requested.ValueKind == JsonValueKind.Number
+            && requested.TryGetInt32(out var requestedValue))
+        {
+            return Math.Clamp(requestedValue, MinimumThinkingBudgetTokens, ceiling);
+        }
+
+        return Math.Clamp(maxTokens / 2, MinimumThinkingBudgetTokens, ceiling);
     }
 
     private static bool TryGetNumber(
