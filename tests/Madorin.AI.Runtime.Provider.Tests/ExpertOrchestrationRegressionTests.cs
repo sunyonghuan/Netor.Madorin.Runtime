@@ -771,10 +771,10 @@ public sealed class ExpertOrchestrationRegressionTests
         await using var fixture = await Fixture.CreateAsync(true, new ToolCatalogSnapshot("0", "0", [tool]));
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "notes.txt"), "receipt", TestContext.CancellationToken);
         fixture.Child.RetryableFailures = 3;
-        fixture.Primary.FileReadRounds = 1;
+        fixture.Primary.FileReadRounds = 2;
         fixture.Primary.BeforeOutput = token => Task.Delay(1100, token);
         var events = await fixture.RunWithSummaryAsync("child", "child-model", false, true,
-            new ExpertContextPolicy("Summary", 2000, 1, SummaryProviderId: "child", SummaryModelId: "child-model", TriggerMessageCount: 30));
+            new ExpertContextPolicy("Summary", 2000, 1, SummaryProviderId: "child", SummaryModelId: "child-model", TriggerMessageCount: 2));
         Assert.AreEqual(MessageTypes.RunCompleted, events[^1].MessageType);
         var first = fixture.Primary.Requests.First();
         Assert.AreEqual("hello", ((TextContentBlock)first.Messages[^1].Content[0]).Text);
@@ -782,7 +782,7 @@ public sealed class ExpertOrchestrationRegressionTests
         Assert.IsGreaterThanOrEqualTo(4, fixture.Child.Requests.Count);
         StringAssert.Contains(((TextContentBlock)fixture.Child.Requests.Last().Messages[1].Content[0]).Text, new string('x', 100));
         Assert.IsNotNull(await fixture.ReadSummaryCacheAsync());
-        Assert.ContainsSingle(await fixture.ReadToolResultsAsync());
+        Assert.HasCount(2, await fixture.ReadToolResultsAsync());
     }
 
     [TestMethod]

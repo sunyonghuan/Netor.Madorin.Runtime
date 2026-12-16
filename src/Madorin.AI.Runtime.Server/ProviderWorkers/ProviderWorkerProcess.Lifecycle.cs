@@ -24,15 +24,28 @@ public sealed partial class ProviderWorkerProcess
             if (_process is { HasExited: false })
             {
                 // 在途调用期间 Worker 不响应 Ping 属于正常忙碌，只有空闲时才用 Ping 判断存活。
-                if (!_invokes.IsEmpty || await TryPingAsync(cancellationToken).ConfigureAwait(false))
+                if (!_invokes.IsEmpty)
                 {
+                    return;
+                }
+
+                if (await TryPingAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                // Ping 超时但进程仍存活：Worker 可能正在回收内存或被系统挂起，不能据此判定崩溃。
+                // 只有进程真正退出后才记崩溃并重启，避免误杀正在服务的工作进程并累积熔断计数。
+                if (_process is { HasExited: false })
+                {
+                    WriteWorkerLog($"Provider worker '{_slug}' ping timed out but the process is still alive; reusing it.");
                     return;
                 }
             }
 
             if (_process is not null)
             {
-                RecordUnexpectedCrash();
+                RecordUnexpectedCrash("process exited before invoke");
                 await KillAsync().ConfigureAwait(false);
                 if (_fuse.IsFused)
                 {
@@ -117,15 +130,15 @@ public sealed partial class ProviderWorkerProcess
         }
         catch (OperationCanceledException)
         {
-            RecordUnexpectedCrash();
-            FailAll($"Worker '{_slug}' hello timed out.");
+            RecordUnexpectedCrash("hello timed out");
+            FailAll($"Worker '{_slug}' hello timed out (exit={DescribeExit()}).");
             await KillAsync().ConfigureAwait(false);
             throw new TimeoutException($"Worker '{_slug}' hello timed out.");
         }
 
         if (!hello.Ok)
         {
-            RecordUnexpectedCrash();
+            RecordUnexpectedCrash($"hello rejected ({hello.Code})");
             FailAll($"Worker '{_slug}' rejected hello ({hello.Code}): {hello.Message}");
             await KillAsync().ConfigureAwait(false);
             throw new InvalidOperationException(

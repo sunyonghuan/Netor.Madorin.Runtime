@@ -17,14 +17,14 @@ public sealed partial class ProviderWorkerProcess
                     .ConfigureAwait(false);
                 if (read.Status == ProviderWorkerFrameReadStatus.EndOfStream)
                 {
-                    RecordUnexpectedCrash();
-                    FailAll("Provider worker stdout closed.");
+                    RecordUnexpectedCrash("stdout closed");
+                    FailAll($"Provider worker stdout closed (exit={DescribeExit()}).");
                     return;
                 }
 
                 if (read.Status == ProviderWorkerFrameReadStatus.Oversize)
                 {
-                    RecordUnexpectedCrash();
+                    RecordUnexpectedCrash($"frame exceeded {ProviderWorkerIpc.MaxFrameLength} bytes");
                     FailAll("Provider worker frame exceeded 16 MiB.");
                     await KillAsync().ConfigureAwait(false);
                     return;
@@ -46,7 +46,7 @@ public sealed partial class ProviderWorkerProcess
         }
         catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or InvalidDataException)
         {
-            RecordUnexpectedCrash();
+            RecordUnexpectedCrash($"reader I/O failed: {ex.GetType().Name}");
             FailAll("Provider worker I/O failed.");
         }
     }
@@ -195,7 +195,7 @@ public sealed partial class ProviderWorkerProcess
         }
     }
 
-    private void RecordUnexpectedCrash()
+    private void RecordUnexpectedCrash(string reason)
     {
         if (Volatile.Read(ref _stopping) != 0)
         {
@@ -207,14 +207,30 @@ public sealed partial class ProviderWorkerProcess
             return;
         }
 
+        WriteWorkerLog($"Provider worker '{_slug}' crashed: {reason}; exit={DescribeExit()}; inFlight={_invokes.Count}.");
         _ = _fuse.RecordCrash();
     }
 
     private async Task KillAsync()
     {
+        WriteWorkerLog($"Provider worker '{_slug}' killed; exit={DescribeExit()}; inFlight={_invokes.Count}.");
         FailAll("Provider worker process was killed.");
         ForceKillTwice();
         await ReapAsync().ConfigureAwait(false);
+    }
+
+    private string DescribeExit()
+    {
+        try
+        {
+            return _process is null ? "none"
+                : _process.HasExited ? $"code={_process.ExitCode}"
+                : "alive";
+        }
+        catch (InvalidOperationException)
+        {
+            return "unknown";
+        }
     }
 
     private void ForceKillTwice()

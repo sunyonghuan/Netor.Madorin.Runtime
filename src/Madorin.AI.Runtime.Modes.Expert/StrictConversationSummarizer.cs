@@ -424,11 +424,38 @@ public static class StrictConversationSummarizer
                 writer.WriteStartObject();
                 writer.WriteString("historicalRole", message.Role);
                 writer.WritePropertyName("historicalContent");
-                JsonSerializer.Serialize(writer, message.Content, RuntimeJsonContext.Default.ContentBlockArray);
+                var blocks = new List<ContentBlock>(message.Content.Length);
+                foreach (var block in message.Content)
+                {
+                    switch (block)
+                    {
+                        case ReasoningContentBlock:
+                            // 思维链对事实摘要没有贡献，却往往占历史记录四分之一以上的体积。
+                            continue;
+                        case ToolResultContentBlock toolResult:
+                            blocks.Add(toolResult with
+                            {
+                                Content = [.. toolResult.Content.Select(TruncateToolResultText)]
+                            });
+                            continue;
+                        default:
+                            blocks.Add(block);
+                            continue;
+                    }
+                }
+                JsonSerializer.Serialize(writer, blocks.ToArray(), RuntimeJsonContext.Default.ContentBlockArray);
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
         }
         return Encoding.UTF8.GetString(stream.GetBuffer(), 0, checked((int)stream.Length));
     }
+
+    /// <summary>单条工具结果文本进入摘要输入时的上限；超出部分对摘要模型没有增量价值。</summary>
+    internal const int MaxToolResultCharsForSummary = 8_192;
+
+    private static ContentBlock TruncateToolResultText(ContentBlock block) =>
+        block is TextContentBlock { Text.Length: > MaxToolResultCharsForSummary } text
+            ? new TextContentBlock(text.Text[..MaxToolResultCharsForSummary] + "\n…[truncated for summary]")
+            : block;
 }

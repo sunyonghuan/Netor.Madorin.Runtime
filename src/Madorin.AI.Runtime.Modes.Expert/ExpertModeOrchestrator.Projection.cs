@@ -13,18 +13,22 @@ public sealed partial class ExpertModeOrchestrator
     private sealed record PreparedProjection(ContextProjectionBuilder.Result Projection, int UncoveredCount,
         bool CacheHit, string? Reason, long RetryAfter = 0)
     {
+        /// <summary>摘要遇到可重试 Provider 错误时的退避时长。</summary>
+        public static readonly TimeSpan TransientSummaryFailureBackoff = TimeSpan.FromSeconds(1);
+
+        /// <summary>摘要遇到确定性失败时的退避时长；避免每轮工具调用都重试注定失败的摘要请求。</summary>
+        public static readonly TimeSpan SummaryFailureBackoff = TimeSpan.FromSeconds(60);
+
         /// <summary>
-        /// 压缩后未覆盖数会回落到保留尾部大小；若检查点只比它多 1，下一轮工具调用立即再次触发压缩。
-        /// 因此压缩后的检查点必须相对阈值留出增量，而非相对当前尾部。
+        /// 再次触发压缩前至少要再累积到阈值所需的增量。
+        /// 每轮工具调用至少新增 assistant + tool result 两条，因此检查点至少要高出 3 条，
+        /// 才能保证两次压缩之间至少隔一轮；摘要失败后的重试同样受此约束。
         /// </summary>
         public long NextCountCheck(int threshold)
         {
             var safeThreshold = Math.Max(threshold, 1);
-            // 压缩后未覆盖数等于保留尾部；再次触发前至少再累积到阈值所需的增量。
-            // 每轮工具调用至少新增 assistant + tool result 两条，因此检查点至少要高出 3 条，
-            // 才能保证压缩后至少隔一轮才允许再次压缩。
             var increment = Math.Max(3, safeThreshold - Math.Max(0, UncoveredCount));
-            return RetryAfter != 0 ? (long)UncoveredCount + 1 : (long)UncoveredCount + increment;
+            return (long)UncoveredCount + increment;
         }
     }
 
@@ -224,8 +228,14 @@ public sealed partial class ExpertModeOrchestrator
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && !policy.SummaryRequired && IsSummaryFailure(ex))
         {
-            var retryAfter = Environment.TickCount64 + 1000;
-            if (!overBudget) { return new(original, uncovered, resolved.IsApplied, "summary-failed", retryAfter); }
+            // 可重试的 Provider 错误保持短退避以便尽快恢复；确定性失败按长间隔退避，
+            // 避免每次工具调用都重新发起注定失败的摘要请求。
+            var backoff = IsRetryableSummaryFailure(ex)
+                ? PreparedProjection.TransientSummaryFailureBackoff
+                : PreparedProjection.SummaryFailureBackoff;
+            var retryAfter = Environment.TickCount64 + (long)backoff.TotalMilliseconds;
+            var reason = $"summary-failed:{DescribeSummaryFailure(ex)}";
+            if (!overBudget) { return new(original, uncovered, resolved.IsApplied, reason, retryAfter); }
             var latestUser = source.Records.LastOrDefault(record => record.Role == RuntimeProviderRoles.User);
             var pinnedUser = latestUser is null ? null : SummaryProjectionResolver.ToMessage(latestUser);
             var history = resolved.IsApplied ? resolved.Messages[1..] : resolved.Messages;
@@ -239,7 +249,8 @@ public sealed partial class ExpertModeOrchestrator
             var kept = window.Messages.Skip(1).Count(message => !StrictConversationSummarizer.IsValidatedSummary(message));
             var projection = new ContextProjectionBuilder.Result(window.Messages[1..], "TailWindow", source.Records.Count - kept,
                 after.Tokens, after.Source);
-            return new(projection, uncovered, false, "summary-deferred-window", retryAfter);
+            // 安全窗口实际只保留了 kept 条，未覆盖数必须如实反映，否则下次检查点会被抬得过高而迟迟不再重试摘要。
+            return new(projection, kept, false, $"summary-deferred-window:{DescribeSummaryFailure(ex)}", retryAfter);
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
@@ -249,6 +260,34 @@ public sealed partial class ExpertModeOrchestrator
 
     private static bool IsSummaryFailure(Exception error) => error is InvalidOperationException or InvalidDataException
         or KeyNotFoundException or TimeoutException or OperationCanceledException or HttpRequestException or IOException or RuntimeProviderException;
+
+    private static bool IsRetryableSummaryFailure(Exception error)
+    {
+        for (var current = error; current is not null; current = current.InnerException)
+        {
+            if (current is SummaryProviderFailedException providerFailure)
+            {
+                return providerFailure.ProviderError.IsRetryable;
+            }
+        }
+        return error is TimeoutException or OperationCanceledException or HttpRequestException or IOException;
+    }
+
+    /// <summary>提取摘要失败类别供诊断回显，不包含对话正文或凭证。</summary>
+    private static string DescribeSummaryFailure(Exception error)
+    {
+        for (var current = error; current is not null; current = current.InnerException)
+        {
+            if (current is SummaryProviderFailedException providerFailure)
+            {
+                return $"provider:{providerFailure.ProviderError.Code}";
+            }
+        }
+        var message = error.Message;
+        var separator = message.IndexOf(':');
+        var code = separator > 0 ? message[..separator] : message;
+        return code.Length > 64 ? code[..64] : code;
+    }
 
     private static async Task<RuntimeProviderRequest?> TryDeferredWindowAsync(IRuntimeProviderAdapter provider,
         RuntimeProviderRequest request, RuntimeProviderMessage[] fixedMessages, RuntimeProviderMessage[] history,

@@ -15,6 +15,8 @@ public static class CompatibleModelCatalog
     public static readonly ProviderModel DeepSeekV4Pro = new(
         "deepseek-v4-pro",
         "DeepSeek 4.1 Pro",
+        ContextWindow: 1_048_576,
+        MaxOutputTokens: 393_216,
         Capabilities: new ProviderCapabilities(
             Streaming: true, ToolCalling: true, Reasoning: true, Usage: true));
 
@@ -22,6 +24,8 @@ public static class CompatibleModelCatalog
     public static readonly ProviderModel DeepSeekFlash = new(
         "deepseek-flash",
         "DeepSeek Flash",
+        ContextWindow: 1_048_576,
+        MaxOutputTokens: 393_216,
         Capabilities: new ProviderCapabilities(
             Streaming: true, ToolCalling: true, Reasoning: true, Usage: true));
 

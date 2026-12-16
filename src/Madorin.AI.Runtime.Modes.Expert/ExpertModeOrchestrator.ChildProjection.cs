@@ -67,7 +67,10 @@ public sealed partial class ExpertModeOrchestrator
             }
             catch (Exception ex) when (!policy.SummaryRequired && !ct.IsCancellationRequested && IsSummaryFailure(ex))
             {
-                var deferred = Environment.TickCount64 + 1000;
+                var backoff = IsRetryableSummaryFailure(ex)
+                    ? PreparedProjection.TransientSummaryFailureBackoff
+                    : PreparedProjection.SummaryFailureBackoff;
+                var deferred = Environment.TickCount64 + (long)backoff.TotalMilliseconds;
                 if (!exceeds) { return (request, deferred); }
                 var window = await TryDeferredWindowAsync(provider, request, request.Messages[..2], history,
                     null, null, budget.InputLimit, true, ct).ConfigureAwait(false);
