@@ -28,4 +28,6 @@
     <Compile Include="..\Madorin.AI.Runtime.Providers.Worker.Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <Import Project="..\ProviderWorker.props" />
+
 </Project>
