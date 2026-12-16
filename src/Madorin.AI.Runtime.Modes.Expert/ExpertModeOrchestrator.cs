@@ -399,6 +399,8 @@ public sealed partial class ExpertModeOrchestrator(
         var agentPromptHash = ComputePromptHash(baseSystemPrompt);
         var compactionThreshold = contextPolicy.TriggerMessageCount is > 0
             ? contextPolicy.TriggerMessageCount.Value : ExpertContextPolicy.DefaultTriggerMessageCount;
+        var compactionTriggerTokens = contextPolicy.TriggerTokens
+            ?? (int)(tokenLimit * (contextPolicy.TriggerRatio ?? ExpertContextPolicy.DefaultTriggerRatio));
         var providerRequest = new RuntimeProviderRequest(invocationId, expert.Agent.AgentId, providerId, modelId,
             [systemMessage], Tools: tools, MaxTokens: budget.OutputLimit, CancellationToken: ct,
             Skills: CreateSkillsContext(snapshot, runId, sessionId),
@@ -410,7 +412,7 @@ public sealed partial class ExpertModeOrchestrator(
         };
         var runSequence = Math.Max(1, await _outbox.GetNextRunSequenceAsync(runId, ct).ConfigureAwait(false));
         ProjectionOperation Prepare(RuntimeProviderRequest input) => new((report, token) => PrepareProjectionAsync(
-            sessionId, contextPolicy, compactionThreshold, tokenLimit, input, agentPromptHash,
+            sessionId, contextPolicy, compactionThreshold, compactionTriggerTokens, tokenLimit, input, agentPromptHash,
             request.Selection.ToolCatalogVersion, report, token), ct);
         PreparedProjection prepared;
         await using (var operation = Prepare(providerRequest))
@@ -997,7 +999,9 @@ public sealed partial class ExpertModeOrchestrator(
             var continued = await EstimateInputAsync(providerRequest, ct).ConfigureAwait(false);
             var previousCoverage = projection.DroppedMessageCount;
             var exceedsInput = continued.Tokens > tokenLimit || FrameLimit(_provider, providerRequest) is not null;
-            if (exceedsInput || (useSummaryStrategy && uncoveredCount >= nextCountCheck && Environment.TickCount64 >= prepared.RetryAfter))
+            var exceedsTriggerTokens = continued.Tokens >= compactionTriggerTokens;
+            if (exceedsInput || (useSummaryStrategy && (uncoveredCount >= nextCountCheck || exceedsTriggerTokens)
+                && Environment.TickCount64 >= prepared.RetryAfter))
             {
                 await using var operation = Prepare(providerRequest);
                 await foreach (var stage in operation.Stages.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))

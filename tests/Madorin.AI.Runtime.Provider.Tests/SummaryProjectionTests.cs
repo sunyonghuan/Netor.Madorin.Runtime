@@ -126,6 +126,39 @@ public sealed class SummaryProjectionTests
     }
 
     [TestMethod]
+    public void TokenTail_KeepsWholeToolUnitAndRespectsBudget()
+    {
+        using var arguments = JsonDocument.Parse("{}");
+        var messages = new RuntimeProviderMessage[] {
+            new("user", [new TextContentBlock("prefix")]),
+            new("assistant", [new ToolCallContentBlock("c", "t", "t", arguments.RootElement.Clone())]),
+            new("tool", [new ToolResultContentBlock("c", "t", true, [new TextContentBlock("result")])]),
+            new("user", [new TextContentBlock("latest")]) };
+        var records = messages.Select((message, index) => new ConversationRecordV1(index.ToString(System.Globalization.CultureInfo.InvariantCulture), index + 1,
+            "inv", "a", message.Role, JsonSerializer.SerializeToElement(message.Content, RuntimeJsonContext.Default.ContentBlockArray),
+            DateTimeOffset.UtcNow)).ToArray();
+        var source = new ConversationCompactionSource(records, "hash");
+
+        // 预算只够最后一个单元时，前面的工具循环整体进入摘要。
+        var tightPrefix = SummaryProjectionResolver.GetCompressiblePrefixCountByTokens(
+            source, 1, Estimate);
+        Assert.AreEqual(3, tightPrefix);
+
+        // 预算充足时，最近的完整工具单元也保留下来。
+        var loosePrefix = SummaryProjectionResolver.GetCompressiblePrefixCountByTokens(
+            source, 1000, Estimate);
+        Assert.AreEqual(0, loosePrefix);
+
+        // 预算为 0 时至少保留最后一个单元，不会把全部记录压进摘要。
+        var zeroPrefix = SummaryProjectionResolver.GetCompressiblePrefixCountByTokens(
+            source, 0, Estimate);
+        Assert.AreEqual(3, zeroPrefix);
+
+        static ProviderTokenEstimate Estimate(RuntimeProviderMessage[] items) =>
+            ProviderTokenEstimator.Estimate(new RuntimeProviderRequest("e", "a", "p", "m", items));
+    }
+
+    [TestMethod]
     [DataRow(null)]
     [DataRow(0)]
     [DataRow(-1)]

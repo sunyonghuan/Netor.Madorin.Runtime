@@ -105,7 +105,7 @@ public sealed partial class ExpertModeOrchestrator
     }
 
     private async Task<PreparedProjection> PrepareProjectionAsync(string sessionId, ExpertContextPolicy policy,
-        int threshold, int tokenLimit, RuntimeProviderRequest request, string promptHash, string catalogVersion,
+        int threshold, int triggerTokens, int tokenLimit, RuntimeProviderRequest request, string promptHash, string catalogVersion,
         Action<CompactionStage> report, CancellationToken ct)
     {
         var useSummary = IsSummaryStrategy(policy.Strategy);
@@ -138,7 +138,8 @@ public sealed partial class ExpertModeOrchestrator
             covered, before.Tokens, before.Source);
         var frameViolation = FrameLimit(_provider, WithHistory(resolved.Messages));
         var overBudget = before.Tokens > tokenLimit || frameViolation is not null;
-        if (!overBudget && (!useSummary || uncovered < threshold))
+        var exceedsTriggerTokens = useSummary && before.Tokens >= triggerTokens;
+        if (!overBudget && !exceedsTriggerTokens && (!useSummary || uncovered < threshold))
         {
             return new(original, uncovered, resolved.IsApplied, resolved.CacheMissReason);
         }
@@ -160,7 +161,7 @@ public sealed partial class ExpertModeOrchestrator
             return new(window with { EstimatedTokens = estimate.Tokens, EstimateSource = estimate.Source }, uncovered, false, resolved.CacheMissReason);
         }
 
-        var prefix = SummaryProjectionResolver.GetCompressiblePrefixCount(source, tailSize);
+        var prefix = ResolveCompressiblePrefix(source, policy, tokenLimit);
         if (overBudget && tailSize > 1)
         {
             var tailExhaustsBudget = prefix <= covered;
@@ -256,6 +257,25 @@ public sealed partial class ExpertModeOrchestrator
         {
             throw new TimeoutException("The automatic compaction deadline elapsed.", ex);
         }
+    }
+
+    /// <summary>
+    /// 优先按 token 预算保留尾部完整单元；未配置尾部 token 时退回按条数。
+    /// 估算用运行时粗估，保证与 Provider 无关且确定。
+    /// </summary>
+    private static int ResolveCompressiblePrefix(ConversationCompactionSource source, ExpertContextPolicy policy, int tokenLimit)
+    {
+        var tailTokens = policy.TailTokens
+            ?? (policy.TailRatio is { } ratio ? (long)(tokenLimit * ratio) : (long?)null);
+        if (tailTokens is > 0)
+        {
+            return SummaryProjectionResolver.GetCompressiblePrefixCountByTokens(
+                source, tailTokens.Value, messages => ProviderTokenEstimator.Estimate(
+                    new RuntimeProviderRequest("tail-estimate", "session-compactor", "p", "m", messages)));
+        }
+
+        var tailSize = policy.TailMessageCount is > 0 ? policy.TailMessageCount.Value : 8;
+        return SummaryProjectionResolver.GetCompressiblePrefixCount(source, tailSize);
     }
 
     private static bool IsSummaryFailure(Exception error) => error is InvalidOperationException or InvalidDataException

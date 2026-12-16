@@ -132,6 +132,60 @@ public sealed class ConnectedRuntimeCompactionTests(TestContext testContext)
     }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task TokenTrigger_CompactsAutomaticallyWhenInputReachesTriggerTokens()
+    {
+        var workspace = Path.Combine(Path.GetTempPath(), "madorin-compaction-token-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspace);
+        var summaryCalls = 0;
+        await using var http = await FakeProviderServer.StartAsync(request =>
+        {
+            using var body = JsonDocument.Parse(request.Body);
+            var isSummary = body.RootElement.GetProperty("model").GetString() == "summary-model";
+            if (isSummary)
+            {
+                Interlocked.Increment(ref summaryCalls);
+            }
+
+            return TextResponse(isSummary ? Summary : "main response", IsStreamingRequest(body));
+        }, testContext.CancellationToken);
+        var config = new HostProviderConfig("host-provider", "OpenAI Compatible",
+            new Uri(http.BaseAddress, "v1").AbsoluteUri, "test-key", Models: ["chat-model", "summary-model"],
+            ModelDescriptors: [new("chat-model", 32768, 2048), new("summary-model", 16384, 1024)]);
+        try
+        {
+            await using var runtime = await RuntimeFixture.StartAsync(workspace, testContext.CancellationToken);
+            var runId = await runtime.Client.StartNewSessionRunAsync(new NewSessionRunRequest(
+                Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), RuntimeMode.Expert,
+                new NextTurnSelection(1, RuntimeMode.Expert, new DefaultSelection("host-provider", "chat-model"),
+                    new ExpertModeOptions(new AgentRef("agent", "v1", "Answer using the conversation facts."),
+                        contextPolicy: new ExpertContextPolicy(Strategy: "Summary", TailMessageCount: 1,
+                            SummaryProviderId: "host-provider", SummaryModelId: "summary-model",
+                            TriggerTokens: 1500, TriggerMessageCount: 1000),
+                        requestControl: new ExpertRequestControl { MaxTokens = 512 })),
+                [new TextContentBlock("original-history-marker " + new string('x', 3000))],
+                ProviderConfigs: [config]), testContext.CancellationToken);
+            await ReadRunAsync(runtime.Client, runId, expectedProjection: false, testContext.CancellationToken);
+            var sessionId = (await runtime.Client.QueryRunAsync(runId, testContext.CancellationToken)).SessionId!;
+            Assert.AreEqual(0, summaryCalls);
+
+            // 输入 token 达到触发线即压缩；条数阈值设为 1000，排除按条数触发。
+            var next = await runtime.Client.StartExistingSessionRunAsync(new ExistingSessionRunRequest(
+                sessionId, Guid.NewGuid().ToString("N"), InputOverride:
+                [new TextContentBlock("token-trigger-turn " + new string('y', 3000))]), testContext.CancellationToken);
+            await ReadRunAsync(runtime.Client, next, expectedProjection: false, testContext.CancellationToken);
+
+            Assert.IsGreaterThan(0, summaryCalls);
+            StringAssert.Contains(http.Requests[^1].Body, "retained-summary-fact");
+            Assert.IsFalse(http.Requests[^1].Body.Contains("original-history-marker", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [TestMethod]
     [Timeout(45_000, CooperativeCancellation = true)]
     public async Task SlowCompaction_DeduplicatesAndRejectsSameSessionMutations_WithoutBlockingOtherSessions()
     {

@@ -16,10 +16,20 @@ public sealed record ExpertContextPolicy(
     string? SummaryProviderId = null,
     string? SummaryModelId = null,
     bool SummaryRequired = false,
-    int? TriggerMessageCount = null)
+    int? TriggerMessageCount = null,
+    int? TriggerTokens = null,
+    double? TriggerRatio = null,
+    int? TailTokens = null,
+    double? TailRatio = null)
 {
     /// <summary>摘要模式未配置触发条数时，未覆盖消息达到该数量即自动压缩。</summary>
     public const int DefaultTriggerMessageCount = 30;
+
+    /// <summary>摘要模式未配置触发 token 时的默认比例；估算输入达到上下文窗口的该比例即压缩。</summary>
+    public const double DefaultTriggerRatio = 0.6;
+
+    /// <summary>摘要模式未配置尾部 token 时的默认比例；压缩后按窗口的该比例保留最近的完整工具单元。</summary>
+    public const double DefaultTailRatio = 0.2;
 }
 
 /// <summary>
