@@ -1,20 +1,32 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <ItemGroup>
-    <ProjectReference Include="..\Madorin.AI.Runtime.Providers.WorkerHost\Madorin.AI.Runtime.Providers.WorkerHost.csproj" />
-    <ProjectReference Include="..\Madorin.AI.Runtime.Providers.Anthropic\Madorin.AI.Runtime.Providers.Anthropic.csproj" />
-  </ItemGroup>
-
+  <!-- 不引用任何项目：Worker 只是宿主与模型之间的适配层，所需契约在项目内按需定义。 -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>madorin-provider-anthropic</AssemblyName>
-    <PublishAot>true</PublishAot>
-    <InvariantGlobalization>true</InvariantGlobalization>
     <RootNamespace>Madorin.AI.Runtime.Providers.Anthropic.Worker</RootNamespace>
     <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>14.0</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StackTraceSupport>false</StackTraceSupport>
+    <IlcScanReflection>false</IlcScanReflection>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <UsePublishAotCross>true</UsePublishAotCross>
+    <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Madorin.AI.Runtime.Providers.Worker.Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+  </ItemGroup>
 
   <Import Project="..\ProviderWorker.props" />
 

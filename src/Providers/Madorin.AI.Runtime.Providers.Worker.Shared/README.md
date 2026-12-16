@@ -22,6 +22,10 @@
 | `ResponsesReasoningStore.cs` | 按 Provider 与 reasoning 文本缓存 Responses 加密签名，供同进程后续调用回传 |
 | `ResponsesClient.cs` | Responses HTTP 调用、SSE/非流式事件投影、工具/推理/usage/图片输出与错误归一 |
 | `ResponsesWorkerHost.cs` | OpenAI Responses Worker 的启动、slug 校验、会话、请求准备、投影调整与错误映射编排 |
+| `AnthropicMessagesProfile.cs` | Anthropic Messages Worker 的 slug、协议、默认基址、API 版本与 `hello.ok` 能力声明 |
+| `AnthropicMessagesRequestBuilder.cs` | 将 Runtime 请求搬运为 Messages JSON：system 提取、thinking 签名回传、tool_use/tool_result（含 base64 图片与文档）、tools 与控制项 |
+| `AnthropicMessagesClient.cs` | Messages HTTP 调用（`x-api-key` + `anthropic-version`）、SSE/非流式解析、usage、finishReason 映射、thinking 签名进程内缓存，以及容器/代码执行结果文件的受限下载与附件写回 |
+| `AnthropicMessagesWorkerHost.cs` | Anthropic Worker 的启动、slug 校验、会话、请求准备与错误映射编排 |
 
 Worker 工程在 `.csproj` 中链接这些文件，例如：
 
@@ -31,4 +35,4 @@ Worker 工程在 `.csproj` 中链接这些文件，例如：
 </ItemGroup>
 ```
 
-当前 Chat Completions 系列共 7 个 Worker（OpenAI Compatible、Ollama、GLM、Kimi、Aliyun、Azure OpenAI、Gemini）；OpenAI Worker 独立走 Responses 路径并复用 `ResponsesWorkerHost`。
+当前 Chat Completions 系列共 7 个 Worker（OpenAI Compatible、Ollama、GLM、Kimi、Aliyun、Azure OpenAI、Gemini）；OpenAI Worker 走 Responses 路径并复用 `ResponsesWorkerHost`；Anthropic Worker 走 Messages 路径并复用 `AnthropicMessagesWorkerHost`。全部 10 个 Worker 均为零 `ProjectReference` 的 Lite Worker，不再有旧架构 Worker。
