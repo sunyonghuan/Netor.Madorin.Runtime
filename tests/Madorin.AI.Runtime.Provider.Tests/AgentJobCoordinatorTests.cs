@@ -1,4 +1,7 @@
+using System.Text.Json;
 using Madorin.AI.Runtime.Services.AgentJobs;
+using Madorin.AI.Runtime.Tools.Abstractions;
+using Madorin.AI.Runtime.Tools.Builtin;
 
 namespace Madorin.AI.Runtime.Provider.Tests;
 
@@ -8,6 +11,51 @@ public sealed class AgentJobCoordinatorTests
     private static readonly string[] ExpectedParallelResults = ["dev:A", "qa:B", "docs:C"];
 
     public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    public async Task Query_ReportsMixedResultsWithoutFailingToolOrCancellingWorker()
+    {
+        var token = TestContext.CancellationToken;
+        await using var coordinator = new AgentJobCoordinator(maxConcurrent: 3);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.BindWorker(async (_, _, task, _, _, _, cancellation) =>
+        {
+            if (task == "pending")
+            {
+                await gate.Task.WaitAsync(cancellation);
+            }
+            return task == "failure" ? new AgentJobWorkerResult(false, null, "provider unavailable")
+                : new AgentJobWorkerResult(true, "delivered", null);
+        });
+        var jobs = coordinator.CreateMany([new("dev", "ok"), new("qa", "failure"), new("review", "pending")], "r", "s", "p");
+        var ids = jobs.Select(job => job.JobId).ToArray();
+        Assert.IsTrue((await coordinator.WaitAsync(ids[..2], 5000, token)).AllTerminal);
+        var executor = new BuiltinAgentJobToolExecutor(coordinator);
+        Task<ToolResult> Query(string tool, string json) => executor.ExecuteAsync(
+            new ToolInvocation("call", tool, "p", null, json, "r", "s", "inv"), token);
+        var single = await Query(BuiltinToolRegistry.AgentJobResultToolId, $$"""{"jobId":"{{ids[2]}}"}""");
+        Assert.IsTrue(single.Success, single.Error);
+        using var pending = JsonDocument.Parse(single.OutputJson!);
+        Assert.IsFalse(pending.RootElement.GetProperty("ready").GetBoolean());
+        var batch = $$"""{"jobIds":["{{ids[0]}}","{{ids[1]}}","{{ids[2]}}"]}""";
+        var wait = await Query(BuiltinToolRegistry.AgentJobWaitToolId, batch[..^1] + ",\"timeoutMs\":100}");
+        Assert.IsTrue(wait.Success, wait.Error);
+        using var snapshot = JsonDocument.Parse(wait.OutputJson!);
+        Assert.IsTrue(snapshot.RootElement.GetProperty("timedOut").GetBoolean());
+        var items = snapshot.RootElement.GetProperty("jobs");
+        Assert.AreEqual("delivered", items[0].GetProperty("result").GetString());
+        Assert.AreEqual("provider unavailable", items[1].GetProperty("error").GetString());
+        Assert.IsFalse(items[2].GetProperty("ready").GetBoolean());
+        gate.SetResult();
+        Assert.IsTrue((await coordinator.WaitAsync(ids, 5000, token)).AllTerminal);
+        var collected = await Query(BuiltinToolRegistry.AgentJobResultToolId, batch);
+        Assert.IsTrue(collected.Success, collected.Error);
+        using var result = JsonDocument.Parse(collected.OutputJson!);
+        Assert.IsFalse(result.RootElement.GetProperty("success").GetBoolean());
+        Assert.IsTrue(result.RootElement.GetProperty("allReady").GetBoolean());
+        Assert.AreEqual("delivered", result.RootElement.GetProperty("jobs")[2].GetProperty("result").GetString());
+        Assert.IsFalse((await Query(BuiltinToolRegistry.AgentJobWaitToolId, """{"jobId":"unknown"}""")).Success);
+    }
 
     [TestMethod]
     public async Task CreateMany_Wait_CollectsParallelResults()
@@ -304,6 +352,67 @@ public sealed class AgentJobCoordinatorTests
         var third = coordinator.Create(new AgentJobCreateRequest("dev", "next"), "r", "s", "p");
         Assert.IsTrue((await coordinator.WaitAsync([third.JobId], 5_000, TestContext.CancellationToken)).AllSucceeded);
         Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
+    public async Task JobWithoutTimeout_RunsUntilCompleted()
+    {
+        await using var coordinator = new AgentJobCoordinator(maxConcurrent: 1);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.BindWorker(async (_, _, _, _, _, _, ct) =>
+        {
+            started.SetResult();
+            await gate.Task.WaitAsync(ct);
+            return new AgentJobWorkerResult(true, "done", null);
+        });
+        var job = coordinator.Create(new AgentJobCreateRequest("dev", "long"), "r", "s", "p");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        var waitTask = coordinator.WaitAsync([job.JobId], timeoutMs: null, TestContext.CancellationToken);
+
+        var early = coordinator.Collect(job.JobId);
+        Assert.AreEqual(AgentJobStates.Running, early.State);
+
+        gate.SetResult();
+        var wait = await waitTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        Assert.IsTrue(wait.AllSucceeded);
+        Assert.AreEqual("done", wait.Jobs.Single().Result);
+    }
+
+    [TestMethod]
+    public async Task JobWithoutTimeout_WaitWithoutTimeout_BlocksUntilTerminal()
+    {
+        await using var coordinator = new AgentJobCoordinator();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.BindWorker(async (_, _, _, _, _, _, ct) =>
+        {
+            await gate.Task.WaitAsync(ct);
+            return new AgentJobWorkerResult(true, "late", null);
+        });
+        var job = coordinator.Create(new AgentJobCreateRequest("dev", "long"), "r", "s", "p");
+        var waitTask = coordinator.WaitAsync([job.JobId], timeoutMs: null, TestContext.CancellationToken);
+        await Task.Delay(300, TestContext.CancellationToken);
+        Assert.IsFalse(waitTask.IsCompleted);
+
+        gate.SetResult();
+        var wait = await waitTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        Assert.IsTrue(wait.AllTerminal);
+        Assert.IsFalse(wait.TimedOut);
+    }
+
+    [TestMethod]
+    public async Task MaxJobTimeout_ClampsExplicitTimeout()
+    {
+        await using var coordinator = new AgentJobCoordinator(maxJobTimeoutMs: 1_000);
+        coordinator.BindWorker(async (_, _, _, _, _, _, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new AgentJobWorkerResult(true, "never", null);
+        });
+        var job = coordinator.Create(new AgentJobCreateRequest("dev", "work", TimeoutMs: 600_000), "r", "s", "p");
+        var wait = await coordinator.WaitAsync([job.JobId], 5_000, TestContext.CancellationToken);
+        Assert.IsTrue(wait.AllTerminal);
+        Assert.AreEqual(AgentJobStates.TimedOut, wait.Jobs.Single().State);
     }
 
     [TestMethod]

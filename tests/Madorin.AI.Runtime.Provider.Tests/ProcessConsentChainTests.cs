@@ -280,10 +280,12 @@ public sealed class ProcessConsentChainTests
 
 
     /// <summary>仿 HostToolGrantFactory：Granted 但 AllowedExecutables 恒为空。</summary>
-    private sealed class HostStyleEmptyExecutableGrantHandler : IToolConsentHandler
+    internal sealed class HostStyleEmptyExecutableGrantHandler : IToolConsentHandler
     {
         private readonly bool _bindToCall;
         private int _permissionCount;
+        public bool Deny { get; init; }
+        public ToolInvocation? LastInvocation { get; private set; }
 
         public HostStyleEmptyExecutableGrantHandler(bool bindToCall = true)
         {
@@ -305,6 +307,13 @@ public sealed class ProcessConsentChainTests
             }
 
             Interlocked.Increment(ref _permissionCount);
+            LastInvocation = context.Invocation;
+            if (Deny)
+            {
+                return Task.FromResult(new ToolPermissionResponse(
+                    context.Request.CorrelationId ?? string.Empty, context.Request.CallId,
+                    ToolAuthorizationDecision.Denied, null, "host denied build"));
+            }
             var grantId = $"host-{Guid.NewGuid():N}";
             var grant = new ToolGrant(
                 grantId,

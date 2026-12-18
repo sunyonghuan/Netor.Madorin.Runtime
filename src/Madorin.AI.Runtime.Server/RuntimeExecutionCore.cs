@@ -144,7 +144,9 @@ internal sealed class RuntimeExecutionCore(
                     reverseExecutor.RequestPermissionAsync,
                     reverseExecutor.RequestApprovalAsync));
         // 并行子 Agent 作业池（无定时）：Run 作用域，Expert 绑定 Worker 后可 create/wait/result 回收。
-        await using var agentJobCoordinator = new AgentJobCoordinator();
+        await using var agentJobCoordinator = new AgentJobCoordinator(
+            maxConcurrent: _runtimeLimits.MaxParallelAgentJobs,
+            maxJobTimeoutMs: _runtimeLimits.MaxAgentJobTimeoutMs);
         var conversationStore = _conversationStore;
         var executors = new List<IToolExecutor>
         {

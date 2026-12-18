@@ -10,13 +10,10 @@ namespace Madorin.AI.Runtime.Services.AgentJobs;
 /// </summary>
 public sealed class AgentJobCoordinator : IAgentJobCoordinator
 {
-    private const int DefaultMaxConcurrent = 8;
+    private const int DefaultMaxConcurrent = 32;
     private const int DefaultMaxJobsPerRun = 64;
-    private const int DefaultJobTimeoutMs = 300_000;
-    private const int MaxJobTimeoutMs = 3_600_000;
-    private const int DefaultWaitTimeoutMs = 300_000;
-    private const int MaxWaitTimeoutMs = 3_600_000;
     private const int DisposeDrainTimeoutMs = 30_000;
+    private const int MinTimeoutMs = 1_000;
 
     private readonly ConcurrentDictionary<string, JobEntry> _jobs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _runningTasks = new(StringComparer.Ordinal);
@@ -29,20 +26,30 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
     private readonly object _workerGate = new();
     private readonly int _maxConcurrent;
     private readonly int _maxJobsPerRun;
+    private readonly int? _maxJobTimeoutMs;
     private AgentJobWorker? _worker;
     private AgentJobWorkerWithRequest? _workerWithRequest;
     private int _disposed;
 
-    public AgentJobCoordinator(int? maxConcurrent = null, int? maxJobsPerRun = null)
+    /// <summary>
+    /// maxJobTimeoutMs 为 null 时不限制作业超时；作业仅在显式传入 timeoutMs 时才计时。
+    /// </summary>
+    public AgentJobCoordinator(
+        int? maxConcurrent = null,
+        int? maxJobsPerRun = null,
+        int? maxJobTimeoutMs = null)
     {
         _maxConcurrent = maxConcurrent is > 0 ? maxConcurrent.Value : DefaultMaxConcurrent;
         _maxJobsPerRun = maxJobsPerRun is > 0 ? maxJobsPerRun.Value : DefaultMaxJobsPerRun;
+        _maxJobTimeoutMs = maxJobTimeoutMs is > 0 ? maxJobTimeoutMs.Value : null;
         _pool = new SemaphoreSlim(_maxConcurrent, _maxConcurrent);
     }
 
     public int MaxConcurrent => _maxConcurrent;
 
     public int MaxJobsPerRun => _maxJobsPerRun;
+
+    public int? MaxJobTimeoutMs => _maxJobTimeoutMs;
 
     public void BindWorker(AgentJobWorker worker)
     {
@@ -242,7 +249,7 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
 
     public async Task<AgentJobWaitResult> WaitAsync(
         IReadOnlyList<string> jobIds,
-        int timeoutMs,
+        int? timeoutMs,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(jobIds);
@@ -273,7 +280,10 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(waitMs);
+        if (waitMs is { } waitTimeoutMs)
+        {
+            timeoutCts.CancelAfter(waitTimeoutMs);
+        }
 
         var timedOut = false;
         try
@@ -383,7 +393,7 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
             TaskScheduler.Default);
     }
 
-    private static JobEntry CreateEntry(
+    private JobEntry CreateEntry(
         AgentJobCreateRequest normalized,
         string runId,
         string sessionId,
@@ -470,7 +480,10 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
             }
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(entry.Cancellation.Token);
-            timeoutCts.CancelAfter(entry.TimeoutMs);
+            if (entry.TimeoutMs is { } jobTimeoutMs)
+            {
+                timeoutCts.CancelAfter(jobTimeoutMs);
+            }
 
             if (entry.IsCancelRequested)
             {
@@ -506,14 +519,17 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
                         return;
                     }
 
-                    if (result.Success && !string.IsNullOrWhiteSpace(result.ResultText)
-                        && (result.Evidence is null || result.Evidence.All(static item => item.Success)))
+                    var failedTool = result.Evidence?.FirstOrDefault(static item => !item.Success);
+                    if (result.Success && !string.IsNullOrWhiteSpace(result.ResultText) && failedTool is null)
                     {
                         entry.MarkCompleted(result.ResultText!, result.Evidence);
                     }
                     else
                     {
-                        entry.MarkFailed(result.Error ?? "Sub-agent failed to complete the task.");
+                        var reason = result.Error ?? (failedTool is not null
+                            ? $"Tool '{failedTool.ToolId}' (call '{failedTool.CallId}') failed."
+                            : result.Success ? "Sub-agent returned no text." : "Sub-agent failed to complete the task.");
+                        entry.MarkFailed(reason, result.ResultText, result.Evidence);
                     }
             }
             catch (OperationCanceledException) when (entry.IsCancelRequested)
@@ -599,24 +615,26 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
             request.AllowedToolIds);
     }
 
-    private static int NormalizeJobTimeout(int? timeoutMs)
+    private int? NormalizeJobTimeout(int? timeoutMs)
     {
         if (timeoutMs is null or <= 0)
         {
-            return DefaultJobTimeoutMs;
+            return null;
         }
 
-        return Math.Clamp(timeoutMs.Value, 1_000, MaxJobTimeoutMs);
+        return _maxJobTimeoutMs is { } max
+            ? Math.Clamp(timeoutMs.Value, MinTimeoutMs, max)
+            : Math.Max(timeoutMs.Value, MinTimeoutMs);
     }
 
-    private static int NormalizeWaitTimeout(int timeoutMs)
+    private static int? NormalizeWaitTimeout(int? timeoutMs)
     {
-        if (timeoutMs <= 0)
+        if (timeoutMs is null or <= 0)
         {
-            return DefaultWaitTimeoutMs;
+            return null;
         }
 
-        return Math.Clamp(timeoutMs, 100, MaxWaitTimeoutMs);
+        return Math.Max(timeoutMs.Value, 100);
     }
 
     private sealed class JobEntry : IDisposable
@@ -639,7 +657,7 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
             string runId,
             string sessionId,
             string parentAgentId,
-            int timeoutMs,
+            int? timeoutMs,
             bool createIfMissing,
             bool temporary,
             string? role,
@@ -669,7 +687,7 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
         public string RunId { get; }
         public string SessionId { get; }
         public string ParentAgentId { get; }
-        public int TimeoutMs { get; }
+        public int? TimeoutMs { get; }
         public bool CreateIfMissing { get; }
         public bool Temporary { get; }
         public string? Role { get; }
@@ -761,7 +779,7 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
             }
         }
 
-        public void MarkFailed(string error)
+        public void MarkFailed(string error, string? result = null, ExpertToolEvidence[]? evidence = null)
         {
             lock (_gate)
             {
@@ -781,6 +799,8 @@ public sealed class AgentJobCoordinator : IAgentJobCoordinator
 
                 _state = AgentJobStates.Failed;
                 _error = error;
+                _result = result;
+                _evidence = evidence;
                 _completedAt = DateTimeOffset.UtcNow;
             }
         }

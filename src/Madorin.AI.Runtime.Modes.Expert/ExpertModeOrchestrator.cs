@@ -292,7 +292,7 @@ public sealed partial class ExpertModeOrchestrator(
                 runId,
                 sessionId,
                 invocationId,
-                expert.Agent.AgentId,
+                expert.Agent,
                 expert.ContextPolicy, ct).ConfigureAwait(false);
             var subAgentRunSequence = Math.Max(1, await _outbox.GetNextRunSequenceAsync(runId, ct).ConfigureAwait(false));
             while (_nestedUsage.TryDequeue(out var childUsage))
@@ -1352,7 +1352,7 @@ public sealed partial class ExpertModeOrchestrator(
         if (targetAgent is null && request.CreateIfMissing && request.Temporary)
         {
             targetAgent = TemporaryAgentFactory.Create(
-                expert.Agent,
+                DelegatingParent(expert.Agent),
                 request.Role ?? request.AgentName,
                 request.Task,
                 request.Capabilities,
@@ -1375,18 +1375,18 @@ public sealed partial class ExpertModeOrchestrator(
             runId,
             sessionId,
             parentInvocationId: Guid.NewGuid().ToString("N"),
-            parentAgentId,
-            expert.ContextPolicy, ct).ConfigureAwait(false);
+            expert.Agent,
+            expert.ContextPolicy, ct, request.AllowedToolIds).ConfigureAwait(false);
 
         if (!success)
         {
             return new AgentJobWorkerResult(
                 false,
                 null,
-                $"Sub-agent '{targetAgent.AgentId}' failed to complete the task. {subAgentError}");
+                $"Sub-agent '{targetAgent.AgentId}' failed to complete the task. {subAgentError}", evidence);
         }
 
-        return new AgentJobWorkerResult(true, FlattenContentText(content), null, evidence);
+        return new AgentJobWorkerResult(true, FlattenContentText(content), subAgentError, evidence);
     }
 
     /// <summary>
@@ -1437,7 +1437,7 @@ public sealed partial class ExpertModeOrchestrator(
         if (targetAgent is null && options.CreateIfMissing && options.Temporary)
         {
             targetAgent = TemporaryAgentFactory.Create(
-                expert.Agent,
+                DelegatingParent(expert.Agent),
                 options.Role ?? agentName,
                 task,
                 options.Capabilities,
@@ -1471,7 +1471,7 @@ public sealed partial class ExpertModeOrchestrator(
         {
             (subAgentContent, success, evidence, subAgentError) = await InvokeSubAgentAsync(
                 resolvedAgentName, targetAgent, task, runId, sessionId,
-                parentInvocationId, expert.Agent.AgentId, expert.ContextPolicy, timeout.Token).ConfigureAwait(false);
+                parentInvocationId, expert.Agent, expert.ContextPolicy, timeout.Token, options.AllowedToolIds).ConfigureAwait(false);
             timeout.Token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -1833,14 +1833,13 @@ public sealed partial class ExpertModeOrchestrator(
                 task,
                 CreateIfMissing: true,
                 Temporary: true,
-                Role: "parallel plan worker",
-                AllowedToolIds: (expert.Agent.AllowedToolIds ?? TemporaryAgentFactory.DefaultReadOnlyToolIds).ToArray())).ToArray();
+                Role: "parallel plan worker")).ToArray();
             var jobs = _agentJobCoordinator.CreateMany(requests, runId, sessionId, expert.Agent.AgentId);
             AgentJobWaitResult wait;
             try
             {
                 wait = await _agentJobCoordinator.WaitAsync(
-                    jobs.Select(static job => job.JobId).ToArray(), 300_000, ct).ConfigureAwait(false);
+                    jobs.Select(static job => job.JobId).ToArray(), null, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -1867,7 +1866,7 @@ public sealed partial class ExpertModeOrchestrator(
             if (target is null && string.Equals(executionPolicy, "TemporaryAgentIfUnmatched", StringComparison.OrdinalIgnoreCase))
             {
                 target = TemporaryAgentFactory.Create(
-                    expert.Agent,
+                    DelegatingParent(expert.Agent),
                     step.AgentName ?? "temporary-worker",
                     step.Description ?? step.Title,
                     null,
@@ -1884,7 +1883,7 @@ public sealed partial class ExpertModeOrchestrator(
 
             var (content, success, evidence, subAgentError) = await InvokeSubAgentAsync(
                 target.AgentId, target, step.Description ?? step.Title, runId, sessionId,
-                invocationId, expert.Agent.AgentId, expert.ContextPolicy, ct).ConfigureAwait(false);
+                invocationId, expert.Agent, expert.ContextPolicy, ct).ConfigureAwait(false);
             stepEvidence = evidence;
             executionResult = FlattenContentText(content);
             if (!success || string.IsNullOrWhiteSpace(executionResult))
@@ -3179,6 +3178,7 @@ public sealed partial class ExpertModeOrchestrator(
         agentListBuilder.AppendLine(
             "- `mcli_agent_job_wait`: wait until terminal (or timeout) then recover results — preferred after create_many");
         agentListBuilder.AppendLine("- `mcli_agent_job_cancel`: request cancel");
+        agentListBuilder.AppendLine("A successful query may include failed or pending jobs. Inspect each state, result and error. Wait only for unfinished jobs; check existing work before retrying.");
         agentListBuilder.AppendLine(
             "There is no cron/timer API; long multi-step orchestration belongs in Work mode.");
         agentListBuilder.AppendLine();
@@ -3340,6 +3340,11 @@ public sealed partial class ExpertModeOrchestrator(
     /// <summary>
     /// Invokes a sub-agent with the delegated task, supporting full tool calling capabilities.
     /// </summary>
+    private AgentRef DelegatingParent(AgentRef parent) => parent.AllowedToolIds is not null ? parent : parent with
+    {
+        AllowedToolIds = CaptureCatalogSnapshot()?.FilterByMode("expert").Tools.Select(tool => tool.ToolId).ToArray() ?? []
+    };
+
     private async Task<(ContentBlock[] content, bool success, ExpertToolEvidence[] evidence, string? error)> InvokeSubAgentAsync(
         string subAgentName,
         AgentRef subAgent,
@@ -3347,10 +3352,12 @@ public sealed partial class ExpertModeOrchestrator(
         string runId,
         string sessionId,
         string parentInvocationId,
-        string parentAgentId,
+        AgentRef parentAgent,
         ExpertContextPolicy? policy,
-        CancellationToken ct)
+        CancellationToken ct,
+        string[]? requestedTools = null)
     {
+        var parentAgentId = parentAgent.AgentId;
         var subInvocationId = Guid.NewGuid().ToString("N");
         var subAgentProviderId = subAgent.ProviderId ?? _provider.ProviderId;
         var subAgentProvider = string.Equals(subAgentProviderId, _provider.ProviderId, StringComparison.Ordinal)
@@ -3399,13 +3406,12 @@ public sealed partial class ExpertModeOrchestrator(
         ToolCatalogSnapshot? CaptureSubAgentCatalog()
         {
             var snapshot = CaptureCatalogSnapshot()?.FilterByMode("expert");
-            return snapshot is null || subAgent.AllowedToolIds is null
-                ? snapshot
-                : new ToolCatalogSnapshot(
+            return snapshot is null ? null : new ToolCatalogSnapshot(
                     snapshot.HostCatalogVersion,
                     snapshot.EffectiveVersion,
                     snapshot.AllTools.Where(tool =>
-                        subAgent.AllowedToolIds.Contains(tool.ToolId, StringComparer.Ordinal)));
+                        TemporaryAgentFactory.CanDelegate(tool.ToolId, parentAgent.AllowedToolIds, requestedTools)
+                        && (subAgent.AllowedToolIds is null || subAgent.AllowedToolIds.Contains(tool.ToolId, StringComparer.Ordinal))));
         }
 
         // Capture tool catalog for sub-agent
@@ -3416,6 +3422,7 @@ public sealed partial class ExpertModeOrchestrator(
 
         var assistantContent = new List<ContentBlock>();
         var evidence = new List<ExpertToolEvidence>();
+        string? firstToolFailure = null;
         var maxToolRounds = _runtimeLimits.MaxToolRounds;
         var maxToolCallsPerRound = _runtimeLimits.MaxToolCallsPerRound;
 
@@ -3543,7 +3550,7 @@ public sealed partial class ExpertModeOrchestrator(
                         "The sub-agent finished without text output after its tool calls.");
                 }
 
-                return (assistantContent.ToArray(), true, evidence.ToArray(), null);
+                return (assistantContent.ToArray(), true, evidence.ToArray(), firstToolFailure);
             }
 
             if (maxToolCallsPerRound is { } toolCallLimit && toolCalls.Length > toolCallLimit)
@@ -3620,6 +3627,10 @@ public sealed partial class ExpertModeOrchestrator(
                 }
 
                 var toolResult = CreateToolResultContent(toolCall, gatewayResult);
+                if (!toolResult.Success)
+                {
+                    firstToolFailure ??= $"Tool '{toolCall.ToolId}' (call '{toolCall.CallId}') failed: {gatewayResult.Error?.Code ?? gatewayResult.Kind.ToString()}.";
+                }
                 evidence.Add(new ExpertToolEvidence(
                     subAgentName, toolCall.CallId, toolCall.ToolId,
                     toolResult.Success, DateTimeOffset.UtcNow));

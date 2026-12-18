@@ -136,6 +136,20 @@ public sealed class LocalRuntime : IAsyncDisposable
                 "MaxToolRounds must be a positive integer or null.");
         }
 
+        if (options.RuntimeLimits.MaxParallelAgentJobs is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                "MaxParallelAgentJobs must be a positive integer or null.");
+        }
+
+        if (options.RuntimeLimits.MaxAgentJobTimeoutMs is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                "MaxAgentJobTimeoutMs must be a positive integer or null.");
+        }
+
         if (options.WorkspaceLockTimeout < TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(options));

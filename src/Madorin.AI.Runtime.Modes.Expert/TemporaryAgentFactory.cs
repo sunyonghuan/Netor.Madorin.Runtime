@@ -10,7 +10,10 @@ internal static class TemporaryAgentFactory
         "mcli_fs_attach"
     ];
 
-    internal static IReadOnlyList<string> DefaultReadOnlyToolIds => DefaultReadOnlyTools;
+    internal static bool CanDelegate(string toolId, string[]? parentTools, string[]? requestedTools) =>
+        !DangerousTools.Contains(toolId)
+        && (parentTools is null || parentTools.Contains(toolId, StringComparer.Ordinal))
+        && (requestedTools is null || requestedTools.Contains(toolId, StringComparer.Ordinal));
 
     private static readonly HashSet<string> DangerousTools = new(StringComparer.Ordinal)
     {
@@ -43,13 +46,8 @@ internal static class TemporaryAgentFactory
         ArgumentException.ThrowIfNullOrWhiteSpace(role);
         ArgumentException.ThrowIfNullOrWhiteSpace(task);
 
-        var requestedTools = requestedToolIds ?? DefaultReadOnlyTools;
-        var parentTools = parent.AllowedToolIds is not null
-            ? parent.AllowedToolIds.ToHashSet(StringComparer.Ordinal)
-            : requestedTools.ToHashSet(StringComparer.Ordinal);
-        var allowedTools = requestedTools
-            .Where(parentTools.Contains)
-            .Where(static tool => !DangerousTools.Contains(tool))
+        var allowedTools = (requestedToolIds ?? parent.AllowedToolIds ?? DefaultReadOnlyTools)
+            .Where(tool => CanDelegate(tool, parent.AllowedToolIds, null))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
 

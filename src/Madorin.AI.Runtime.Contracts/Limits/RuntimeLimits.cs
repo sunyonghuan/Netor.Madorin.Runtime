@@ -13,4 +13,10 @@ public sealed record RuntimeLimits(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     int? MaxToolCallsPerRound = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    long? MaxToolResultBytesPerInvocation = null);
+    long? MaxToolResultBytesPerInvocation = null,
+    /// <summary>并行子 Agent 作业池的并发上限；null 使用默认值。</summary>
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MaxParallelAgentJobs = null,
+    /// <summary>并行子 Agent 作业允许的最大超时毫秒数；null 表示不限制。</summary>
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MaxAgentJobTimeoutMs = null);

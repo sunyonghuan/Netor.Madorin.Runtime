@@ -180,11 +180,11 @@ public sealed class BuiltinAgentJobToolExecutor(IAgentJobCoordinator coordinator
             var collects = _coordinator.CollectMany(jobIds);
             var allReady = collects.All(static c => c.Ready);
             var allSuccess = collects.All(static c => c.Success);
-            var toolSuccess = allReady && allSuccess;
+            var batchSucceeded = allReady && allSuccess;
             var json = ToolJson.Write(writer =>
             {
                 writer.WriteStartObject();
-                writer.WriteBoolean("success", toolSuccess);
+                writer.WriteBoolean("success", batchSucceeded);
                 writer.WriteBoolean("allReady", allReady);
                 writer.WriteBoolean("allSucceeded", allSuccess);
                 writer.WriteStartArray("jobs");
@@ -196,19 +196,15 @@ public sealed class BuiltinAgentJobToolExecutor(IAgentJobCoordinator coordinator
                 writer.WriteEndArray();
                 writer.WriteString(
                     "message",
-                    toolSuccess
+                    batchSucceeded
                         ? $"Recovered {collects.Count} successful agent job(s)."
                         : allReady
                             ? "All listed jobs are terminal, but one or more did not succeed."
                             : "One or more agent jobs are not ready yet.");
                 writer.WriteEndObject();
             });
-            return new ToolResult(
-                invocation.CallId,
-                invocation.ToolId,
-                toolSuccess,
-                json,
-                toolSuccess ? null : "Not all agent jobs succeeded.");
+            var missing = collects.FirstOrDefault(static item => string.IsNullOrEmpty(item.State));
+            return missing is null ? Ok(invocation, json) : Error(invocation, missing.Message);
         }
 
         if (!TryReadJobId(root, out var jobId, out var error))
@@ -218,12 +214,7 @@ public sealed class BuiltinAgentJobToolExecutor(IAgentJobCoordinator coordinator
 
         var collected = _coordinator.Collect(jobId);
         var singleJson = ToolJson.Write(writer => WriteCollect(writer, collected));
-        return new ToolResult(
-            invocation.CallId,
-            invocation.ToolId,
-            collected.Ready && collected.Success,
-            singleJson,
-            collected.Ready && collected.Success ? null : collected.Message);
+        return string.IsNullOrEmpty(collected.State) ? Error(invocation, collected.Message) : Ok(invocation, singleJson);
     }
 
     private async Task<ToolResult> WaitAsync(
@@ -256,11 +247,15 @@ public sealed class BuiltinAgentJobToolExecutor(IAgentJobCoordinator coordinator
             return Error(invocation, "Provide jobId or a non-empty jobIds array.");
         }
 
-        var timeoutMs = 300_000;
-        if (root.TryGetProperty("timeoutMs", out var timeoutElement)
-            && timeoutElement.ValueKind == JsonValueKind.Number
-            && timeoutElement.TryGetInt32(out var parsedTimeout))
+        int? timeoutMs = null;
+        if (root.TryGetProperty("timeoutMs", out var timeoutElement))
         {
+            if (timeoutElement.ValueKind != JsonValueKind.Number
+                || !timeoutElement.TryGetInt32(out var parsedTimeout) || parsedTimeout < 100)
+            {
+                return Error(invocation, "'timeoutMs' must be an integer of at least 100 milliseconds.");
+            }
+
             timeoutMs = parsedTimeout;
         }
 
@@ -275,11 +270,11 @@ public sealed class BuiltinAgentJobToolExecutor(IAgentJobCoordinator coordinator
         }
 
         var collects = _coordinator.CollectMany(jobIds);
-        var toolSuccess = wait.AllTerminal && wait.AllSucceeded;
+        var batchSucceeded = wait.AllTerminal && wait.AllSucceeded;
         var json = ToolJson.Write(writer =>
         {
             writer.WriteStartObject();
-            writer.WriteBoolean("success", toolSuccess);
+            writer.WriteBoolean("success", batchSucceeded);
             writer.WriteBoolean("allTerminal", wait.AllTerminal);
             writer.WriteBoolean("allSucceeded", wait.AllSucceeded);
             writer.WriteBoolean("timedOut", wait.TimedOut);
@@ -292,7 +287,7 @@ public sealed class BuiltinAgentJobToolExecutor(IAgentJobCoordinator coordinator
             writer.WriteEndArray();
             writer.WriteString(
                 "message",
-                toolSuccess
+                batchSucceeded
                     ? $"Recovered {collects.Count} successful agent job(s)."
                     : wait.TimedOut
                         ? "Wait timed out before all agent jobs finished."
@@ -302,12 +297,7 @@ public sealed class BuiltinAgentJobToolExecutor(IAgentJobCoordinator coordinator
             writer.WriteEndObject();
         });
 
-        return new ToolResult(
-            invocation.CallId,
-            invocation.ToolId,
-            toolSuccess,
-            json,
-            toolSuccess ? null : "Not all agent jobs succeeded.");
+        return Ok(invocation, json);
     }
 
     private ToolResult Cancel(ToolInvocation invocation, JsonElement root)

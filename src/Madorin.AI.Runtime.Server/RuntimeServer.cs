@@ -216,6 +216,20 @@ public sealed class RuntimeServer : IAsyncDisposable
                 "MaxToolRounds must be a positive integer or null.");
         }
 
+        if (options.BlobLimits.MaxParallelAgentJobs is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                "MaxParallelAgentJobs must be a positive integer or null.");
+        }
+
+        if (options.BlobLimits.MaxAgentJobTimeoutMs is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                "MaxAgentJobTimeoutMs must be a positive integer or null.");
+        }
+
         if (options.HostLeaseTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(

@@ -403,6 +403,147 @@ public sealed class ExpertOrchestrationRegressionTests
     }
 
     [TestMethod]
+    public async Task Wait_MixedJobs_ReachesNextParentRequestWithBothOutcomes()
+    {
+        await using var fixture = await Fixture.CreateAsync(withTools: true);
+        fixture.Primary.WaitForJobs = request =>
+        {
+            var jobs = fixture.Jobs.CreateMany([new("Reviewer", "inspect"), new("missing", "inspect")],
+                "r", "s", request.AgentId);
+            return $$"""{"jobIds":["{{jobs[0].JobId}}","{{jobs[1].JobId}}"],"timeoutMs":5000}""";
+        };
+        await fixture.RunWithoutContextPolicyAsync();
+        var receipt = Assert.ContainsSingle(fixture.Primary.Requests.Last().Messages
+            .SelectMany(message => message.Content).OfType<ToolResultContentBlock>());
+        var text = ((TextContentBlock)receipt.Content.Single()).Text;
+        Assert.IsTrue(receipt.Success, text);
+        using var document = JsonDocument.Parse(text);
+        var items = document.RootElement.GetProperty("jobs");
+        Assert.IsFalse(document.RootElement.GetProperty("allSucceeded").GetBoolean());
+        StringAssert.Contains(items[0].GetProperty("result").GetString()!, "review done");
+        StringAssert.Contains(items[1].GetProperty("error").GetString()!, "missing");
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task TemporaryJob_BuildThroughConsent_ReturnsCommandOutcomeToParent(bool approve)
+    {
+        var handler = new ProcessConsentChainTests.HostStyleEmptyExecutableGrantHandler { Deny = !approve };
+        await using var fixture = await Fixture.CreateAsync(withTools: true, handler: handler);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(60));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "Probe.csproj"), """
+            <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+              <TargetFramework>net10.0</TargetFramework><RestoreSources>$(MSBuildProjectDirectory)</RestoreSources>
+              <NuGetAudit>false</NuGetAudit><OutputType>Exe</OutputType>
+            </PropertyGroup></Project>
+            """, deadline.Token);
+        fixture.Primary.Respond = BuildJobResponse;
+        var events = await fixture.RunWithoutContextPolicyAsync(deadline.Token);
+        Assert.AreEqual(MessageTypes.RunCompleted, events[^1].MessageType);
+        var parent = fixture.Primary.Requests.Last(request => request.AgentId == "primary");
+        var wait = Receipts(parent).Single(result => result.CallId == "wait-build");
+        var feedback = ReceiptText(wait);
+        Assert.IsTrue(wait.Success, feedback);
+        Assert.AreEqual(1, handler.PermissionCount, feedback);
+        Assert.AreEqual("primary", handler.LastInvocation!.ParentAgentId);
+        Assert.AreEqual(BuiltinToolRegistry.CommandToolId, handler.LastInvocation.ToolId);
+        var child = fixture.Primary.Requests.Last(request => request.AgentId == handler.LastInvocation.AgentId);
+        var command = Receipts(child).Single(result => result.CallId == "build");
+        var output = ReceiptText(command);
+        Assert.AreEqual(approve, command.Success, output);
+        var source = Path.Combine(fixture.Root, "Program.cs");
+        var binary = Path.Combine(fixture.Root, "bin", "Debug", "net10.0", "Probe.dll");
+        Assert.AreEqual(approve, File.Exists(source), output);
+        Assert.AreEqual(approve, File.Exists(binary), output);
+        if (approve)
+        {
+            using var process = JsonDocument.Parse(output);
+            Assert.AreEqual(0, process.RootElement.GetProperty("exitCode").GetInt32(), output);
+            Assert.AreEqual("return 0;", (await File.ReadAllTextAsync(source, deadline.Token)).Trim());
+            Assert.IsGreaterThan(0L, new FileInfo(binary).Length);
+        }
+        using var report = JsonDocument.Parse(feedback);
+        var job = report.RootElement.GetProperty("jobs")[0];
+        Assert.AreEqual(approve ? "completed" : "failed", job.GetProperty("state").GetString(), feedback);
+        Assert.AreEqual(approve, report.RootElement.GetProperty("allSucceeded").GetBoolean(), feedback);
+        if (!approve)
+        {
+            StringAssert.Contains(output, "host denied build");
+            var error = job.GetProperty("error").GetString()!;
+            StringAssert.Contains(error, BuiltinToolRegistry.CommandToolId);
+            StringAssert.Contains(error, RuntimeErrorCodes.ToolPermissionRequired);
+        }
+        using var creation = JsonDocument.Parse(ReceiptText(Receipts(parent).Single(result => result.CallId == "create-build")));
+        Assert.AreEqual(creation.RootElement.GetProperty("jobId").GetString(), job.GetProperty("jobId").GetString());
+        StringAssert.Contains(job.GetProperty("result").GetString()!, approve ? "build succeeded" : "build blocked");
+    }
+
+    private static IEnumerable<ToolResultContentBlock> Receipts(RuntimeProviderRequest request) =>
+        request.Messages.SelectMany(message => message.Content).OfType<ToolResultContentBlock>();
+
+    private static string ReceiptText(ToolResultContentBlock receipt) => ((TextContentBlock)receipt.Content.Single()).Text;
+
+    private static RuntimeProviderEvent BuildJobResponse(RuntimeProviderRequest request)
+    {
+        ToolCallCompleteProviderEvent Call(string callId, string toolId, string arguments)
+        {
+            Assert.IsTrue(request.Tools!.Any(tool => tool.ToolId == toolId), toolId);
+            return new(request.InvocationId, callId, toolId, toolId, arguments);
+        }
+
+        var receipt = Receipts(request).LastOrDefault();
+        if (request.AgentId == "primary")
+        {
+            if (receipt is null)
+            {
+                return Call("create-build", BuiltinToolRegistry.AgentJobCreateToolId,
+                    """{"agentName":"builder","temporary":true,"createIfMissing":true,"task":"Write Program.cs and build Probe.csproj"}""");
+            }
+            if (receipt.CallId == "create-build")
+            {
+                Assert.IsTrue(receipt.Success, ReceiptText(receipt));
+                using var created = JsonDocument.Parse(ReceiptText(receipt));
+                var jobId = created.RootElement.GetProperty("jobId").GetString();
+                return Call("wait-build", BuiltinToolRegistry.AgentJobWaitToolId, $$"""{"jobIds":["{{jobId}}"]}""");
+            }
+            return new TextDeltaProviderEvent(request.InvocationId, "received");
+        }
+        if (receipt is null)
+        {
+            return Call("build", BuiltinToolRegistry.CommandToolId,
+                """{"script":"echo 'return 0;' > Program.cs\ndotnet build Probe.csproj -v:q","timeoutMs":30000}""");
+        }
+        return new TextDeltaProviderEvent(request.InvocationId, receipt.Success ? "build succeeded" : "build blocked");
+    }
+
+    [TestMethod]
+    public async Task ParallelTemporaryJob_InheritsWorkingToolsWithoutControlTools()
+    {
+        await using var fixture = await Fixture.CreateAsync(withTools: true);
+        await fixture.StartAsync();
+        var job = fixture.Jobs.Create(new AgentJobCreateRequest("unmatched", "inspect", CreateIfMissing: true, Temporary: true),
+            "r", "s", "primary");
+        Assert.IsTrue((await fixture.Jobs.WaitAsync([job.JobId], 5000, TestContext.CancellationToken)).AllSucceeded);
+        var tools = fixture.Primary.Requests.Single().Tools!.Select(tool => tool.ToolId).ToArray();
+        Assert.Contains("mcli_command", tools);
+        Assert.DoesNotContain("mcli_agent_job_cancel", tools);
+        Assert.DoesNotContain("mcli_memory_write", tools);
+    }
+
+    [TestMethod]
+    public async Task Delegate_ConfiguredAgent_RespectsExplicitEmptyList()
+    {
+        await using var fixture = await Fixture.CreateAsync(withTools: true);
+        await fixture.StartAsync();
+        var result = await fixture.RouteAsync("RouteDelegateAgentToolAsync", "mcli_delegate_agent",
+            """{"agentName":"Reviewer","task":"inspect","allowedToolIds":[]}""");
+        Assert.IsTrue(result.Success);
+        Assert.IsEmpty(fixture.Child.Requests.Last().Tools!);
+    }
+
+    [TestMethod]
     public async Task ParallelTemporaryJob_PreservesExplicitParentAuthorizedWriteTools()
     {
         await using var fixture = await Fixture.CreateAsync(withTools: true);
@@ -872,7 +1013,8 @@ public sealed class ExpertOrchestrationRegressionTests
         private ConversationStore _store = null!;
         public int ScanCount { get; private set; }
 
-        public static async Task<Fixture> CreateAsync(bool withTools = false, ToolCatalogSnapshot? initialCatalog = null, RuntimeLimits? limits = null)
+        public static async Task<Fixture> CreateAsync(bool withTools = false, ToolCatalogSnapshot? initialCatalog = null,
+            RuntimeLimits? limits = null, IToolConsentHandler? handler = null)
         {
             var fixture = new Fixture();
             Directory.CreateDirectory(fixture.Root);
@@ -880,14 +1022,23 @@ public sealed class ExpertOrchestrationRegressionTests
             await SqliteSchema.EnsureCreatedAsync(fixture._connection);
             fixture._outbox = new SqliteEventOutbox(fixture._connection);
             ToolCatalogStore? catalog = null;
+            ToolConsentCoordinator? consent = null;
             if (withTools)
             {
                 var validator = new JsonSchemaToolValidator();
                 catalog = new ToolCatalogStore(new BuiltinToolRegistry(), validator);
                 fixture._intents = new SqliteToolIntentRepository(fixture._connection);
-                fixture._gateway = new ToolGateway(catalog, validator,
-                    new ToolAuthorizationService(fixture._intents, RuntimeToolPolicy.CreateRestricted(fixture.Root)),
-                    [new ReadFileToolExecutor(fixture.Root)], fixture._intents, fixture._outbox);
+                var resolver = handler is null ? null : new BuiltinToolConsentScopeResolver();
+                var authorization = new ToolAuthorizationService(fixture._intents,
+                    RuntimeToolPolicy.CreateRestricted(fixture.Root), scopeResolver: resolver);
+                fixture._gateway = new ToolGateway(catalog, validator, authorization,
+                    [new ReadFileToolExecutor(fixture.Root), new BuiltinAgentJobToolExecutor(fixture.Jobs),
+                        new BuiltinCommandToolExecutor()], fixture._intents, fixture._outbox);
+                if (handler is not null)
+                {
+                    consent = new ToolConsentCoordinator(fixture._gateway, authorization, catalog.CaptureSnapshot(),
+                        handler, resolver!, fixture.Root, fixture._intents);
+                }
             }
             fixture._store = new ConversationStore(fixture.Root, new ConversationStoreOptions
             {
@@ -903,6 +1054,7 @@ public sealed class ExpertOrchestrationRegressionTests
             fixture.Orchestrator = new ExpertModeOrchestrator(fixture.Primary,
                 fixture._store, new SqliteSessionRepository(fixture._connection),
                 fixture._outbox, fixture.Root, toolGateway: fixture._gateway,
+                toolConsentCoordinator: consent,
                 toolCatalogSnapshot: initialCatalog, runtimeLimits: limits,
                 liveCatalogProvider: initialCatalog is not null || catalog is null ? null : catalog.CaptureSnapshot,
                 agentJobCoordinator: fixture.Jobs,
@@ -985,20 +1137,20 @@ public sealed class ExpertOrchestrationRegressionTests
             }
         }
 
-        public async Task<List<RuntimeEventEnvelope>> RunWithoutContextPolicyAsync()
+        public async Task<List<RuntimeEventEnvelope>> RunWithoutContextPolicyAsync(CancellationToken ct = default)
         {
             var repository = new SqliteSessionRepository(_connection);
             var sessionId = await repository.CreateSessionAsync(
-                RuntimeMode.Expert, "unknown-window-session", TimeSpan.FromHours(1));
-            var runId = await repository.CreateRunAsync(sessionId, "unknown-window-run", TimeSpan.FromHours(1));
-            await repository.TransitionRunStatusAsync(runId, RunStatus.Accepted, RunStatus.Preparing);
-            await repository.TransitionRunStatusAsync(runId, RunStatus.Preparing, RunStatus.Running);
+                RuntimeMode.Expert, "unknown-window-session", TimeSpan.FromHours(1), ct);
+            var runId = await repository.CreateRunAsync(sessionId, "unknown-window-run", TimeSpan.FromHours(1), ct);
+            await repository.TransitionRunStatusAsync(runId, RunStatus.Accepted, RunStatus.Preparing, ct);
+            await repository.TransitionRunStatusAsync(runId, RunStatus.Preparing, RunStatus.Running, ct);
             var options = Options with { RequestControl = new ExpertRequestControl { MaxTokens = 128 } };
             var request = new NewSessionRunRequest("s", "r", RuntimeMode.Expert,
                 new NextTurnSelection(1, RuntimeMode.Expert, new("primary", "primary-model"), options),
                 [new TextContentBlock("hello without a configured window")]);
             var events = new List<RuntimeEventEnvelope>();
-            await foreach (var item in Orchestrator.RunAsync(runId, sessionId, request, "runtime"))
+            await foreach (var item in Orchestrator.RunAsync(runId, sessionId, request, "runtime", ct))
             {
                 events.Add(item);
             }
@@ -1077,6 +1229,8 @@ public sealed class ExpertOrchestrationRegressionTests
         public Func<CancellationToken, Task>? BeforeOutput { get; set; }
         public int FileReadRounds { get; set; }
         public int RetryableFailures { get; set; }
+        public Func<RuntimeProviderRequest, string>? WaitForJobs { get; set; }
+        public Func<RuntimeProviderRequest, RuntimeProviderEvent>? Respond { get; set; }
         public Func<RuntimeProviderRequest, int>? Estimate { get; set; }
         public ValueTask<ProviderTokenEstimate> EstimateTokensAsync(RuntimeProviderRequest request, CancellationToken ct = default)
         {
@@ -1089,6 +1243,21 @@ public sealed class ExpertOrchestrationRegressionTests
             RuntimeProviderRequest request, [EnumeratorCancellation] CancellationToken ct = default)
         {
             Requests.Enqueue(request);
+            if (Respond is not null)
+            {
+                var response = Respond(request);
+                yield return response;
+                yield return new InvocationCompletedProviderEvent(request.InvocationId,
+                    response is ToolCallCompleteProviderEvent ? "tool_calls" : "stop");
+                yield break;
+            }
+            if (WaitForJobs is not null && Requests.Count == 1)
+            {
+                const string toolId = BuiltinToolRegistry.AgentJobWaitToolId;
+                yield return new ToolCallCompleteProviderEvent(request.InvocationId, "wait-jobs", toolId, toolId, WaitForJobs(request));
+                yield return new InvocationCompletedProviderEvent(request.InvocationId, "tool_calls");
+                yield break;
+            }
             if (Requests.Count <= RetryableFailures)
             {
                 yield return new InvocationFailedProviderEvent(request.InvocationId, new("ServerError", "provider", "Temporary failure", true, null, "test"));

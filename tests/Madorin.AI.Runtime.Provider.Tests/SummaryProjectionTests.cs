@@ -53,13 +53,62 @@ public sealed class SummaryProjectionTests
     }
 
     [TestMethod]
-    [DataRow("length", false)]
-    [DataRow("tool_calls", true)]
-    public async Task Summary_RejectsTruncationAndStructuredToolCalls(string finishReason, bool toolCall)
+    public async Task Summary_TruncatedSingleUnitFailsWithoutResending()
     {
-        var provider = new SummaryProvider(ValidJson) { FinishReason = finishReason, EmitToolCall = toolCall };
-        await Assert.ThrowsAsync<InvalidDataException>(() => GenerateAsync(provider));
+        var provider = new SummaryProvider(ValidJson) { FinishReason = "length" };
+        var exception = await Assert.ThrowsAsync<InvalidDataException>(() => GenerateAsync(provider));
+        StringAssert.Contains(exception.Message, "summary_invalid");
+        Assert.HasCount(1, provider.Requests);
+    }
+
+    [TestMethod]
+    public async Task Summary_StructuredToolCallsReceiveOneCorrection()
+    {
+        var provider = new SummaryProvider(ValidJson) { FinishReason = "tool_calls", EmitToolCall = true };
+        var exception = await Assert.ThrowsAsync<InvalidDataException>(() => GenerateAsync(provider));
+        StringAssert.Contains(exception.Message, "summary_invalid");
         Assert.HasCount(2, provider.Requests);
+    }
+
+    [TestMethod]
+    public async Task Summary_OutputTruncationSplitsBatchAndRetriesSubBatches()
+    {
+        var provider = new SummaryProvider(ValidJson)
+        {
+            ContextWindow = 1_000_000,
+            Responder = static (request, _) =>
+            {
+                var material = ((TextContentBlock)request.Messages[1].Content[0]).Text;
+                var truncated = material.Contains("left-marker", StringComparison.Ordinal)
+                    && material.Contains("right-marker", StringComparison.Ordinal);
+                return (ValidJson, truncated ? "length" : "stop");
+            }
+        };
+        RuntimeProviderMessage[] history =
+        [
+            new("user", [new TextContentBlock("left-marker " + new string('a', 1000))]),
+            new("user", [new TextContentBlock("right-marker " + new string('b', 1000))])
+        ];
+
+        var result = await StrictConversationSummarizer.GenerateAsync(
+            provider, "p", "m", history, ct: TestContext.CancellationToken);
+
+        Assert.IsTrue(StrictConversationSummarizer.IsValidatedSummary(result));
+        Assert.HasCount(4, provider.Requests);
+        foreach (var request in provider.Requests)
+        {
+            Assert.AreEqual(100_000, request.MaxTokens);
+            Assert.AreEqual(100_000, request.RequestControl?.MaxTokens);
+        }
+        var firstMaterial = Material(provider.Requests[0]);
+        StringAssert.Contains(firstMaterial, "left-marker");
+        StringAssert.Contains(firstMaterial, "right-marker");
+        StringAssert.Contains(Material(provider.Requests[1]), "left-marker");
+        StringAssert.Contains(Material(provider.Requests[2]), "right-marker");
+        StringAssert.Contains(Material(provider.Requests[3]), "Historical conversation summary");
+
+        static string Material(RuntimeProviderRequest request) =>
+            ((TextContentBlock)request.Messages[1].Content[0]).Text;
     }
 
     [TestMethod]
@@ -219,11 +268,41 @@ public sealed class SummaryProjectionTests
     }
 
     [TestMethod]
+    [DataRow(null, 100_000, 100_000)]
+    [DataRow(0, 100_000, 100_000)]
+    [DataRow(2_000_000, 100_000, 100_000)]
+    [DataRow(128_000, 100_000, 28_000)]
+    [DataRow(32_000, 28_800, 3_200)]
+    public void SummaryBudget_UsesFixedSliceAndWindowSafeOutput(
+        int? contextWindow, int expectedInput, int expectedOutput)
+    {
+        var budget = ContextTokenBudget.ResolveSummary(
+            new ProviderModel("m", "m", ContextWindow: contextWindow),
+            StrictConversationSummarizer.SummarySliceInputTokens);
+
+        Assert.AreEqual(expectedInput, budget.InputLimit);
+        Assert.AreEqual(expectedOutput, budget.OutputLimit);
+    }
+
+    [TestMethod]
+    public void SummaryBudget_RespectsDeclaredModelOutputLimit()
+    {
+        var budget = ContextTokenBudget.ResolveSummary(
+            new ProviderModel("m", "m", ContextWindow: 1_000_000, MaxOutputTokens: 8_192),
+            StrictConversationSummarizer.SummarySliceInputTokens);
+
+        Assert.AreEqual(100_000, budget.InputLimit);
+        Assert.AreEqual(8_192, budget.OutputLimit);
+    }
+
+    [TestMethod]
     public async Task Summary_UnknownWindowStillCallsProvider()
     {
         var provider = new SummaryProvider(ValidJson) { ContextWindow = 0 };
         Assert.IsTrue(StrictConversationSummarizer.IsValidatedSummary(await GenerateAsync(provider)));
         Assert.HasCount(1, provider.Requests);
+        Assert.AreEqual(100_000, provider.Requests[0].MaxTokens);
+        Assert.AreEqual(100_000, provider.Requests[0].RequestControl?.MaxTokens);
     }
 
     [TestMethod]
@@ -245,6 +324,8 @@ public sealed class SummaryProjectionTests
         foreach (var request in provider.Requests)
         {
             Assert.IsTrue(request.UseNonStreamingResponse);
+            Assert.AreEqual(100_000, request.MaxTokens);
+            Assert.AreEqual(100_000, request.RequestControl?.MaxTokens);
             Assert.IsLessThanOrEqualTo(
                 StrictConversationSummarizer.SummarySliceInputTokens,
                 ProviderTokenEstimator.Estimate(request).InputTokens!.Value);
@@ -325,6 +406,7 @@ public sealed class SummaryProjectionTests
         public int ContextWindow { get; init; } = 32_000;
         public string FinishReason { get; init; } = "stop";
         public bool EmitToolCall { get; init; }
+        public Func<RuntimeProviderRequest, int, (string Text, string FinishReason)>? Responder { get; init; }
         public IReadOnlyList<ProviderModel> Models => [new("m", "m", ContextWindow: ContextWindow)];
         public List<RuntimeProviderRequest> Requests { get; } = [];
         public Task ValidateCapabilitiesAsync(ContentBlock[] input, CancellationToken ct = default) => Task.CompletedTask;
@@ -334,12 +416,15 @@ public sealed class SummaryProjectionTests
             ct.ThrowIfCancellationRequested();
             Requests.Add(request);
             await Task.Yield();
+            var index = Requests.Count - 1;
+            var (text, finishReason) = Responder?.Invoke(request, index)
+                ?? (outputs[Math.Min(index, outputs.Length - 1)], FinishReason);
             if (EmitToolCall)
             {
                 yield return new ToolCallDeltaProviderEvent(request.InvocationId, "call", "tool", "{}");
             }
-            yield return new TextDeltaProviderEvent(request.InvocationId, outputs[Math.Min(Requests.Count - 1, outputs.Length - 1)]);
-            yield return new InvocationCompletedProviderEvent(request.InvocationId, FinishReason);
+            yield return new TextDeltaProviderEvent(request.InvocationId, text);
+            yield return new InvocationCompletedProviderEvent(request.InvocationId, finishReason);
         }
     }
 }

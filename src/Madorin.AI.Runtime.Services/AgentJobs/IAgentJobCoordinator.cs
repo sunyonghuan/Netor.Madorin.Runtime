@@ -47,7 +47,7 @@ public interface IAgentJobCoordinator : IAsyncDisposable
     /// </summary>
     public Task<AgentJobWaitResult> WaitAsync(
         IReadOnlyList<string> jobIds,
-        int timeoutMs,
+        int? timeoutMs,
         CancellationToken ct = default);
 }
 

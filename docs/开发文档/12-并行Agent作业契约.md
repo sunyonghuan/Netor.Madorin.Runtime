@@ -2,7 +2,7 @@
 
 > CatalogVersion：`3.2.0`  
 > 范围：**并行入队 + 结果回收**。不含 cron/delay。  
-> V1 约束：实际子 Agent 调用**串行化**（保护共享 Provider/Gateway/SessionStore）；create 仍立即返回。
+> 作业在单次 Run 内并发执行，创建后立即返回编号。
 
 ## 1. 目标
 
@@ -47,12 +47,16 @@ pending → running → completed
 
 ### `result`
 
-| 情况 | `ready` | `success`（JSON 与 ToolResult 一致） |
+查询取得有效快照时 `ToolResult.Success=true`，表示主智能体可以读取 JSON。JSON 的 `success` 表示作业是否成功。查询参数无效、未知编号或权限拒绝仍按工具错误处理。
+
+| 情况 | `ready` | JSON `success` |
 | --- | --- | --- |
 | 未终态 / cancelling | false | false |
 | `completed` | true | true |
 | 其它终态 | true | false |
 | 批量：全部 completed | — | true；否则 false |
+
+`wait` 和 `result` 中，`failed` 仍可带 `result`。例如命令审批被拒绝后子智能体给出说明，作业会保留该说明和工具证据，`error` 指出失败工具、调用 ID 和可用的错误码。先判断 `state`，再核对实际产物；有回复不等于交付成功，失败也不代表没有写过文件。
 
 ### `wait`
 
@@ -61,7 +65,7 @@ pending → running → completed
 | `allTerminal` | 全部终态 |
 | `allSucceeded` | 全部 `completed` |
 | `timedOut` | 等待超时 |
-| `success` / ToolResult.Success | **`allTerminal && allSucceeded`** |
+| JSON `success` | **`allTerminal && allSucceeded`** |
 
 未知 `jobId`：**不空等**，立即 `success=false` + 错误信息。
 
@@ -70,20 +74,21 @@ pending → running → completed
 | 项 | 默认 |
 | --- | --- |
 | 并发池（排队进入 running） | 8 |
-| Worker 实际调用 | **串行 1**（共享依赖安全） |
 | 单 Run 非终态作业上限 | 64 |
-| Job 默认超时 | 300_000 ms |
-| Wait 默认超时 | 300_000 ms |
+| Job 默认超时 | 不单独限时；显式 `timeoutMs` 最小 1000，从取得执行槽后计时 |
+| Wait 默认超时 | 不单独限时；显式 `timeoutMs` 最小 100，只结束本次等待，不取消作业 |
 | Dispose 排空等待 | 30_000 ms |
 
 `create_many`：任一请求非法 → **全部不入队**。容量不足 → 抛错且不入队。
+
+直接委派、并行作业和计划分派默认继承父级可委派工具，保留角色限制，排除记忆写入、兄弟作业控制、再次委派及计划管理。`allowedToolIds` 只能收窄，`[]` 禁用工具。实际调用仍受宿主授权、审批和撤销约束。等待和作业均受父 Run 生命周期约束。
 
 ## 6. 推荐流程
 
 ```text
 mcli_agent_job_create_many → jobIds
 mcli_agent_job_wait { jobIds, timeoutMs }
-  → success=true 时使用 jobs[].result
+  → 逐项检查 jobs[].state、result 和 error；只继续等待未完成项，重派前核对已有交付
 ```
 
 ## 7. 生命周期

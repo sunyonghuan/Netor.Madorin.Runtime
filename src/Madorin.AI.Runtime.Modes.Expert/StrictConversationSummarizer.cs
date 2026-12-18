@@ -62,7 +62,7 @@ public static class StrictConversationSummarizer
         var sliceBudget = inputTokenBudget is > 0
             ? Math.Min(inputTokenBudget.Value, SummarySliceInputTokens)
             : SummarySliceInputTokens;
-        var budget = ContextTokenBudget.Resolve(model, sliceBudget);
+        var budget = ContextTokenBudget.ResolveSummary(model, sliceBudget);
         var material = messages;
         for (var level = 0; level < 8; level++)
         {
@@ -71,7 +71,7 @@ public static class StrictConversationSummarizer
             var summaries = new List<RuntimeProviderMessage>(batches.Count);
             for (var index = 0; index < batches.Count; index++)
             {
-                summaries.Add(await GenerateBatchAsync(batches[index], level, index + 1, batches.Count)
+                summaries.AddRange(await GenerateBatchWithSplitAsync(batches[index], level, index + 1, batches.Count)
                     .ConfigureAwait(false));
             }
             if (summaries.Count == 1)
@@ -196,7 +196,7 @@ public static class StrictConversationSummarizer
                     var outputEstimate = ProviderTokenEstimator.Estimate(request with { Messages = [result] }).InputTokens;
                     if (outputEstimate > budget.OutputLimit)
                     {
-                        throw new InvalidDataException("Summary exceeds its output budget.");
+                        throw new SummaryOutputLimitException("Summary exceeds its output budget.");
                     }
                     token.ThrowIfCancellationRequested();
                     return result;
@@ -234,6 +234,10 @@ public static class StrictConversationSummarizer
                     var error = ex is RuntimeProviderException failure ? failure.Error : ProviderErrorFactory.Create(providerId, ex);
                     if (!await TryRetryAsync(error).ConfigureAwait(false)) { throw CreateProviderFailure(error); }
                 }
+                catch (SummaryOutputLimitException)
+                {
+                    throw;
+                }
                 catch (InvalidDataException ex) when (!token.IsCancellationRequested)
                 {
                     if (state.CorrectionUsed)
@@ -251,6 +255,33 @@ public static class StrictConversationSummarizer
                 state.OnRetry(++attempt);
                 await Task.Delay(TimeSpan.FromMilliseconds(200 * (attempt - 1)), token).ConfigureAwait(false);
                 return true;
+            }
+        }
+
+        async Task<RuntimeProviderMessage[]> GenerateBatchWithSplitAsync(
+            RuntimeProviderMessage[] batch, int level, int batchIndex, int batchCount)
+        {
+            try
+            {
+                return [await GenerateBatchAsync(batch, level, batchIndex, batchCount).ConfigureAwait(false)];
+            }
+            catch (SummaryOutputLimitException ex)
+            {
+                var units = ContextProjectionBuilder.BuildAtomicMessageUnits(batch);
+                if (units.Count < 2)
+                {
+                    throw new InvalidDataException("summary_invalid: " + ex.Message, ex);
+                }
+
+                var splitIndex = units.Count / 2;
+                var left = units.Take(splitIndex).SelectMany(static unit => unit).ToArray();
+                var right = units.Skip(splitIndex).SelectMany(static unit => unit).ToArray();
+                var summaries = new List<RuntimeProviderMessage>(2);
+                summaries.AddRange(await GenerateBatchWithSplitAsync(left, level, batchIndex, batchCount)
+                    .ConfigureAwait(false));
+                summaries.AddRange(await GenerateBatchWithSplitAsync(right, level, batchIndex, batchCount)
+                    .ConfigureAwait(false));
+                return summaries.ToArray();
             }
         }
     }
@@ -282,6 +313,16 @@ public static class StrictConversationSummarizer
             || (status is null
                 && string.Equals(error.Code, RuntimeErrorCodes.ProviderProtocolError, StringComparison.Ordinal));
     }
+
+    private static bool IsNormalFinishReason(string? finishReason) =>
+        string.Equals(finishReason, "stop", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(finishReason, "end_turn", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(finishReason, "completed", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsOutputLimitFinishReason(string? finishReason) =>
+        string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(finishReason, "max_tokens", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(finishReason, "max_output_tokens", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>单次摘要请求的接收进度，失败时用于判断是「一开始就失败」还是「中途断开」。</summary>
     private sealed class ResponseProgress
@@ -326,15 +367,17 @@ public static class StrictConversationSummarizer
                 case TextDeltaProviderEvent delta:
                     if (text.Length + delta.Delta.Length > 262_144)
                     {
-                        throw new InvalidDataException("Summary exceeds the response size limit.");
+                        throw new SummaryOutputLimitException("Summary exceeds the response size limit.");
                     }
                     text.Append(delta.Delta);
                     progress.TextLength = text.Length;
                     break;
                 case InvocationCompletedProviderEvent done:
-                    if (!string.Equals(done.FinishReason, "stop", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(done.FinishReason, "end_turn", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(done.FinishReason, "completed", StringComparison.OrdinalIgnoreCase))
+                    if (IsOutputLimitFinishReason(done.FinishReason))
+                    {
+                        throw new SummaryOutputLimitException("Summary was truncated or did not finish normally.");
+                    }
+                    if (!IsNormalFinishReason(done.FinishReason))
                     {
                         throw new InvalidDataException("Summary was truncated or did not finish normally.");
                     }
@@ -458,4 +501,11 @@ public static class StrictConversationSummarizer
         block is TextContentBlock { Text.Length: > MaxToolResultCharsForSummary } text
             ? new TextContentBlock(text.Text[..MaxToolResultCharsForSummary] + "\n…[truncated for summary]")
             : block;
+
+    private sealed class SummaryOutputLimitException : Exception
+    {
+        public SummaryOutputLimitException(string message) : base(message)
+        {
+        }
+    }
 }
