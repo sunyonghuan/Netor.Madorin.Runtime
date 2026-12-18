@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.Sqlite;
+using Microsoft.Data.Sqlite;
 
 namespace Madorin.AI.Runtime.Persistence.Sqlite;
 
@@ -1690,6 +1690,13 @@ public static class SqliteSchema
         CancellationToken ct)
     {
         if (!await SchemaObjectExistsAsync(conn, "table", "tool_grants", ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        // Columns already present: skip BEGIN IMMEDIATE on every open connection.
+        if (await ColumnExistsAsync(conn, "tool_grants", "allowed_skill_script_keys", ct).ConfigureAwait(false)
+            && await ColumnExistsAsync(conn, "tool_grants", "skill_catalog_version", ct).ConfigureAwait(false))
         {
             return;
         }
