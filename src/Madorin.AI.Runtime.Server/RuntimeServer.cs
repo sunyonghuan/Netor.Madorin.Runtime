@@ -45,9 +45,7 @@ public sealed class RuntimeServer : IAsyncDisposable
     private readonly TimeSpan _handshakeClockSkew;
     private readonly int _heartbeatIntervalSeconds;
     private readonly TimeSpan _hostLeaseTimeout;
-    private readonly TimeSpan _outboxRetention;
-    private readonly TimeSpan _runIndexRetention;
-    private readonly TimeSpan _historyCleanupInterval;
+    private readonly SqliteHistoryCleanupBackgroundService _historyCleanupService;
     private readonly RuntimeLimits _limits;
     private readonly Func<NextTurnSelection, IRuntimeProviderAdapter>? _providerResolver;
     private readonly SessionCompactionService _compactionService;
@@ -102,9 +100,6 @@ public sealed class RuntimeServer : IAsyncDisposable
         _handshakeClockSkew = options.HandshakeClockSkew;
         _heartbeatIntervalSeconds = options.HeartbeatIntervalSeconds;
         _hostLeaseTimeout = options.HostLeaseTimeout;
-        _outboxRetention = options.OutboxRetention;
-        _runIndexRetention = options.RunIndexRetention;
-        _historyCleanupInterval = options.HistoryCleanupInterval;
         _limits = options.BlobLimits;
         _workerSupervisor = options.WorkerSupervisor ?? new ProviderWorkerSupervisor(
             workerLog: line => ProviderWorkerLog.Write(diagnosticLog, line));
@@ -120,6 +115,12 @@ public sealed class RuntimeServer : IAsyncDisposable
         }
 
         _diagnosticLog = diagnosticLog;
+        _historyCleanupService = new SqliteHistoryCleanupBackgroundService(
+            _databaseConnectionString,
+            options.OutboxRetention,
+            options.RunIndexRetention,
+            options.HistoryCleanupInterval,
+            diagnosticLog);
         _compactionService = new SessionCompactionService(
             _dataDirectory,
             _databaseConnectionString,
@@ -422,7 +423,7 @@ public sealed class RuntimeServer : IAsyncDisposable
                     stoppingToken),
                 MonitorHostLeasesAsync(stoppingToken),
                 ReconcilePendingTerminalRunsAsync(stoppingToken),
-                CleanupSqliteHistoryAsync(stoppingToken),
+                _historyCleanupService.RunAsync(stoppingToken),
                 _fatalSignal.Task
             };
 
@@ -3098,47 +3099,6 @@ public sealed class RuntimeServer : IAsyncDisposable
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                 await ReconcilePendingTerminalRunsOnceAsync().ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-        }
-    }
-
-    private async Task CleanupSqliteHistoryAsync(CancellationToken ct)
-    {
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                if (_activeRuns.IsEmpty)
-                {
-                    try
-                    {
-                        await SqliteHistoryCleanup.CleanupAsync(
-                                _databaseConnectionString,
-                                _outboxRetention,
-                                _runIndexRetention,
-                                SqliteWriteChannel.GetOrCreate(_databaseConnectionString),
-                                ct)
-                            .ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        await _diagnosticLog.TryWriteAsync(
-                                RuntimeDiagnosticLogLevel.Warning,
-                                "HistoryCleanupFailed",
-                                alwaysWrite: false,
-                                exception: ex)
-                            .ConfigureAwait(false);
-                    }
-                }
-
-                await Task.Delay(_historyCleanupInterval, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

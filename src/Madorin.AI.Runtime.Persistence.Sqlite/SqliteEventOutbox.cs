@@ -330,6 +330,11 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
             command.Parameters.AddWithValue("$ackedAt", FormatTimestamp(DateTimeOffset.UtcNow));
             command.Parameters.AddWithValue("$lastConfirmedGsn", lastConfirmedGsn);
             await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await AdvanceAcknowledgedWatermarkAsync(
+                _connection,
+                transaction,
+                lastConfirmedGsn,
+                ct).ConfigureAwait(false);
             transaction.Commit();
             DeleteMemoryReplayThrough(lastConfirmedGsn);
             DeleteReplayCopiesThrough(lastConfirmedGsn);
@@ -391,13 +396,13 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
         {
             await using var command = _connection.CreateCommand();
             command.CommandText = """
-                SELECT COALESCE(MAX(gsn), 0)
-                FROM event_outbox
-                WHERE status = $acknowledged AND acked_at IS NOT NULL;
+                SELECT COALESCE(last_acked_gsn, 0)
+                FROM gsn_sequence
+                WHERE id = 1;
                 """;
-            command.Parameters.AddWithValue("$acknowledged", AcknowledgedStatus);
             var value = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            return Convert.ToInt64(value, CultureInfo.InvariantCulture);
+            var persisted = Convert.ToInt64(value, CultureInfo.InvariantCulture);
+            return Math.Max(persisted, Volatile.Read(ref _acknowledgedGsn));
         }
         finally
         {
@@ -439,7 +444,7 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
 
             using var ackCommand = _connection.CreateCommand();
             ackCommand.CommandText =
-                "SELECT COALESCE(MAX(gsn), 0) FROM event_outbox WHERE acked_at IS NOT NULL;";
+                "SELECT COALESCE(last_acked_gsn, 0) FROM gsn_sequence WHERE id = 1;";
             var acknowledged = Convert.ToInt64(
                 ackCommand.ExecuteScalar(),
                 CultureInfo.InvariantCulture);
@@ -551,6 +556,34 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
             command.Parameters.AddWithValue("$ackedAt", acknowledgedAt);
             command.Parameters.AddWithValue("$lastConfirmedGsn", lastConfirmedGsn);
             await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await AdvanceAcknowledgedWatermarkAsync(
+                connection,
+                transaction,
+                lastConfirmedGsn,
+                ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask AdvanceAcknowledgedWatermarkAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long lastConfirmedGsn,
+        CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            UPDATE gsn_sequence
+            SET last_acked_gsn = CASE
+                WHEN last_acked_gsn < $lastConfirmedGsn THEN $lastConfirmedGsn
+                ELSE last_acked_gsn
+            END
+            WHERE id = 1;
+            """;
+        command.Parameters.AddWithValue("$lastConfirmedGsn", lastConfirmedGsn);
+        if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidDataException("The GSN sequence seed row is missing.");
         }
     }
 

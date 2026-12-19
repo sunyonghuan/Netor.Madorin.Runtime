@@ -73,26 +73,26 @@ internal static class DatabaseCommands
         var command = new Command(
             "prune",
             "Delete expired local replay, idempotency, and Run index history.");
-        var outboxRetentionDaysOption = CommandOptions.Create<int?>(
-            "--outbox-retention-days",
-            "Delete acknowledged Outbox rows older than this many days; defaults to 7.");
+        var outboxRetentionMinutesOption = CommandOptions.Create<int?>(
+            "--outbox-retention-minutes",
+            "Delete acknowledged Outbox rows confirmed at least this many minutes ago; defaults to 2.");
         var runIndexRetentionDaysOption = CommandOptions.Create<int?>(
             "--run-index-retention-days",
             "Delete terminal Run indexes older than this many days; defaults to 30.");
-        command.Options.Add(outboxRetentionDaysOption);
+        command.Options.Add(outboxRetentionMinutesOption);
         command.Options.Add(runIndexRetentionDaysOption);
         command.SetAction(async parseResult =>
         {
             try
             {
-                var outboxRetentionDays =
-                    parseResult.GetValue(outboxRetentionDaysOption) ?? 7;
+                var outboxRetentionMinutes =
+                    parseResult.GetValue(outboxRetentionMinutesOption) ?? 2;
                 var runIndexRetentionDays =
                     parseResult.GetValue(runIndexRetentionDaysOption) ?? 30;
-                if (outboxRetentionDays <= 0 || runIndexRetentionDays <= 0)
+                if (outboxRetentionMinutes <= 0 || runIndexRetentionDays <= 0)
                 {
                     throw new ArgumentException(
-                        "Retention values must be positive whole numbers of days.");
+                        "Outbox retention must be positive minutes and Run index retention must be positive days.");
                 }
 
                 var context = await StandaloneRuntimeContext.CreatePreparedAsync(
@@ -102,14 +102,14 @@ internal static class DatabaseCommands
                 var result = await DatabaseMaintenanceService.PruneHistoryAsync(
                         context.WorkspaceRoot,
                         context.DataDirectory,
-                        TimeSpan.FromDays(outboxRetentionDays),
+                        TimeSpan.FromMinutes(outboxRetentionMinutes),
                         TimeSpan.FromDays(runIndexRetentionDays))
                     .ConfigureAwait(false);
                 WritePruneResult(
                     parseResult,
                     jsonOption,
                     output,
-                    outboxRetentionDays,
+                    outboxRetentionMinutes,
                     runIndexRetentionDays,
                     result);
                 return ExitCodes.Success;
@@ -754,7 +754,7 @@ internal static class DatabaseCommands
         ParseResult parseResult,
         Option<bool> jsonOption,
         TextWriter output,
-        int outboxRetentionDays,
+        int outboxRetentionMinutes,
         int runIndexRetentionDays,
         DatabaseHistoryPruneResult result)
     {
@@ -767,7 +767,7 @@ internal static class DatabaseCommands
                 writer.WriteString("status", "ok");
                 writer.WriteString("dataDirectory", result.DataDirectory);
                 writer.WriteString("databasePath", result.DatabasePath);
-                writer.WriteNumber("outboxRetentionDays", outboxRetentionDays);
+                writer.WriteNumber("outboxRetentionMinutes", outboxRetentionMinutes);
                 writer.WriteNumber("runIndexRetentionDays", runIndexRetentionDays);
                 writer.WriteNumber("deletedOutboxRows", result.DeletedOutboxRows);
                 writer.WriteNumber(

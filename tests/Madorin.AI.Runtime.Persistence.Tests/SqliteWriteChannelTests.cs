@@ -600,7 +600,9 @@ public sealed class SqliteWriteChannelTests
                     INSERT INTO event_outbox(gsn, run_id, run_sequence, message_type, payload, status, created_at, acked_at)
                     VALUES(1, 'run-old', 0, 'x', '{}', 'acknowledged', '2020-01-01T00:00:00.0000000+00:00', '2020-01-01T00:00:00.0000000+00:00'),
                           (2, 'run-new', 0, 'x', '{}', 'acknowledged', '2099-01-01T00:00:00.0000000+00:00', '2099-01-01T00:00:00.0000000+00:00'),
-                          (3, 'run-pending', 0, 'x', '{}', 'pending', '2020-01-01T00:00:00.0000000+00:00', NULL);
+                          (3, 'run-pending', 0, 'x', '{}', 'pending', '2020-01-01T00:00:00.0000000+00:00', NULL),
+                          (4, 'run-created-old-acked-new', 0, 'x', '{}', 'acknowledged', '2020-01-01T00:00:00.0000000+00:00', '2099-01-01T00:00:00.0000000+00:00'),
+                          (5, 'run-created-new-acked-old', 0, 'x', '{}', 'acknowledged', '2099-01-01T00:00:00.0000000+00:00', '2020-01-01T00:00:00.0000000+00:00');
                     """;
                 await command.ExecuteNonQueryAsync(TestContext.CancellationToken);
             }
@@ -611,8 +613,176 @@ public sealed class SqliteWriteChannelTests
                 TimeSpan.FromDays(1),
                 TestContext.CancellationToken);
 
-            Assert.AreEqual(1, result.DeletedOutboxRows);
-            Assert.AreEqual(2, CountRows(path));
+            Assert.AreEqual(2, result.DeletedOutboxRows);
+            Assert.AreEqual(3, CountRows(path));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            TryDelete(path);
+            TryDelete(path + "-wal");
+            TryDelete(path + "-shm");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15_000, CooperativeCancellation = true)]
+    public async Task AcknowledgedWatermark_IsPersistedByQueueAndSurvivesCleanup()
+    {
+        var path = Path.Combine(
+            Path.GetTempPath(),
+            "madorin-write-channel-tests",
+            Guid.NewGuid().ToString("N") + ".db");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        try
+        {
+            var connectionString = $"Data Source={path};Pooling=False";
+            await using var connection = new SqliteConnection(connectionString);
+            await connection.OpenAsync(TestContext.CancellationToken);
+            await SqliteSchema.EnsureCreatedAsync(connection, TestContext.CancellationToken);
+            var channel = SqliteWriteChannel.GetOrCreate(
+                connectionString,
+                batchSize: 32,
+                flushInterval: TimeSpan.FromMilliseconds(10));
+            using var outbox = new SqliteEventOutbox(
+                connection,
+                writeQueue: channel);
+
+            var first = await outbox.AppendAsync(
+                "ack-run",
+                0,
+                "run.accepted",
+                "{}",
+                TestContext.CancellationToken);
+            var second = await outbox.AppendAsync(
+                "ack-run",
+                1,
+                "run.completed",
+                "{}",
+                TestContext.CancellationToken);
+            await outbox.AcknowledgeAsync(second, TestContext.CancellationToken);
+            await channel.FlushAsync(TestContext.CancellationToken);
+
+            Assert.AreEqual(
+                second,
+                Scalar(path, "SELECT last_acked_gsn FROM gsn_sequence WHERE id = 1;"));
+            await using (var command = connection.CreateCommand())
+            {
+                command.CommandText = """
+                    UPDATE event_outbox
+                    SET acked_at = '2020-01-01T00:00:00.0000000+00:00'
+                    WHERE gsn <= $lastAcked;
+                    """;
+                command.Parameters.AddWithValue("$lastAcked", second);
+                await command.ExecuteNonQueryAsync(TestContext.CancellationToken);
+            }
+
+            var cleanup = await SqliteHistoryCleanup.CleanupAsync(
+                connectionString,
+                TimeSpan.FromMinutes(2),
+                TimeSpan.FromDays(30),
+                channel,
+                TestContext.CancellationToken);
+            Assert.AreEqual(2, cleanup.DeletedOutboxRows);
+            Assert.AreEqual(0L, CountRows(path));
+
+            using var restarted = new SqliteEventOutbox(connection);
+            Assert.AreEqual(
+                second,
+                await restarted.GetAcknowledgedGsnAsync(TestContext.CancellationToken));
+            Assert.AreEqual(
+                checked(second + 1),
+                await restarted.AppendAsync(
+                    "after-cleanup",
+                    0,
+                    "run.accepted",
+                    "{}",
+                    TestContext.CancellationToken));
+            Assert.IsGreaterThan(first, second);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            TryDelete(path);
+            TryDelete(path + "-wal");
+            TryDelete(path + "-shm");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15_000, CooperativeCancellation = true)]
+    public async Task SchemaVersion24_InitializesAcknowledgedWatermarkFromAcknowledgedOutbox()
+    {
+        var path = Path.Combine(
+            Path.GetTempPath(),
+            "madorin-write-channel-tests",
+            Guid.NewGuid().ToString("N") + ".db");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        try
+        {
+            var connectionString = $"Data Source={path};Pooling=False";
+            await using var connection = new SqliteConnection(connectionString);
+            await connection.OpenAsync(TestContext.CancellationToken);
+            await SqliteSchema.MigrateAsync(
+                connection,
+                0,
+                23,
+                TestContext.CancellationToken);
+            await using (var command = connection.CreateCommand())
+            {
+                command.CommandText = """
+                    UPDATE gsn_sequence
+                    SET next_gsn = 10
+                    WHERE id = 1;
+
+                    INSERT INTO event_outbox(
+                        gsn,
+                        run_id,
+                        run_sequence,
+                        message_type,
+                        payload,
+                        status,
+                        created_at,
+                        acked_at)
+                    VALUES(
+                        7,
+                        'acknowledged-run',
+                        0,
+                        'run.completed',
+                        '{}',
+                        'acknowledged',
+                        '2026-01-01T00:00:00.0000000+00:00',
+                        '2026-01-01T00:01:00.0000000+00:00'),
+                        (
+                        9,
+                        'pending-run',
+                        0,
+                        'run.accepted',
+                        '{}',
+                        'pending',
+                        '2026-01-01T00:02:00.0000000+00:00',
+                        NULL);
+                    """;
+                await command.ExecuteNonQueryAsync(TestContext.CancellationToken);
+            }
+
+            await SqliteSchema.MigrateAsync(
+                connection,
+                23,
+                24,
+                TestContext.CancellationToken);
+
+            Assert.AreEqual(
+                24,
+                await SqliteSchema.ValidateReadOnlyAsync(
+                    connection,
+                    TestContext.CancellationToken));
+            Assert.AreEqual(
+                7L,
+                Scalar(path, "SELECT last_acked_gsn FROM gsn_sequence WHERE id = 1;"));
+            Assert.AreEqual(
+                10L,
+                Scalar(path, "SELECT next_gsn FROM gsn_sequence WHERE id = 1;"));
         }
         finally
         {

@@ -220,7 +220,7 @@ madorin storage gc --workspace <workspace> --dry-run --older-than 7
 
 - `db backup --output` names the destination database file; `--include-messages` also writes a sibling `.messages.zip` archive of the messages directory and takes the workspace lock.
 - `db migrate --to <version>` targets a schema version; omit it to apply the latest supported migration. `--dry-run` shows the plan without locking or writing.
-- `db prune` removes expired acknowledged Outbox rows, idempotency keys, and old terminal Run indexes; use `--outbox-retention-days` and `--run-index-retention-days` to override the 7-day and 30-day defaults.
+- `db prune` removes expired acknowledged Outbox rows, idempotency keys, and old terminal Run indexes; use `--outbox-retention-minutes` and `--run-index-retention-days` to override the 2-minute and 30-day defaults. Runtime also runs this cleanup automatically every minute.
 - `db check`, `storage check`, Session queries, and `ctl` queries are read-only. Follow this escalation order: check, back up, dry-run, then perform the smallest confirmed repair.
 
 | Operation | Required non-interactive confirmation |

@@ -153,8 +153,8 @@ public static class SqliteHistoryCleanup
                 SELECT id
                 FROM event_outbox
                 WHERE acked_at IS NOT NULL
-                  AND created_at <= $cutoff
-                ORDER BY created_at, id
+                  AND acked_at <= $cutoff
+                ORDER BY acked_at, id
                 LIMIT $batchSize
             );
             """;

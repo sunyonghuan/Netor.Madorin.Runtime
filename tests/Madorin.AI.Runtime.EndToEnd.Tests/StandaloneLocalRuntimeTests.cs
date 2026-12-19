@@ -652,6 +652,23 @@ public sealed class StandaloneLocalRuntimeTests
     }
 
     [TestMethod]
+    public void HistoryCleanupDefaults_UseLowLatencyRetention()
+    {
+        var localOptions = new LocalRuntimeOptions(
+            "workspace",
+            "data",
+            "logs",
+            "instance",
+            _ => throw new NotSupportedException());
+        var serverOptions = new RuntimeServerOptions("workspace");
+
+        Assert.AreEqual(TimeSpan.FromMinutes(2), localOptions.OutboxRetention);
+        Assert.AreEqual(TimeSpan.FromMinutes(1), localOptions.HistoryCleanupInterval);
+        Assert.AreEqual(TimeSpan.FromMinutes(2), serverOptions.OutboxRetention);
+        Assert.AreEqual(TimeSpan.FromMinutes(1), serverOptions.HistoryCleanupInterval);
+    }
+
+    [TestMethod]
     [Timeout(15_000, CooperativeCancellation = true)]
     public async Task StartAsync_CleansAcknowledgedOutboxHistoryInBackground()
     {

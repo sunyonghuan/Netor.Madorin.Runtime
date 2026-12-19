@@ -330,8 +330,8 @@
     {
       "path": "db prune",
       "usage": "madorin db prune [options]",
-      "helpSha256": "e405ed27d8c4a29d1dce88388364486f284e5bdbdb9a2ec6373ae2b5e3b4ce63",
-      "options": ["--outbox-retention-days", "--run-index-retention-days"],
+      "helpSha256": "b2eb6d5a877ef533e2fcf963399dc04c94f5e934883b133753b428006e057715",
+      "options": ["--outbox-retention-minutes", "--run-index-retention-days"],
       "arguments": [],
       "example": ["db", "prune"]
     },

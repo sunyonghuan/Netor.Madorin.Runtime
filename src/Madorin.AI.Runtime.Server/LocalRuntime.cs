@@ -48,9 +48,6 @@ public sealed class LocalRuntime : IAsyncDisposable
     private readonly IProviderWorkerSupervisor _workerSupervisor;
     private readonly CancellationTokenSource _historyCleanupCancellation = new();
     private readonly Task _historyCleanupTask;
-    private readonly TimeSpan _outboxRetention;
-    private readonly TimeSpan _runIndexRetention;
-    private readonly TimeSpan _historyCleanupInterval;
     private int _disposed;
 
     private LocalRuntime(
@@ -80,9 +77,6 @@ public sealed class LocalRuntime : IAsyncDisposable
         _workspaceLock = workspaceLock;
         _skillCatalog = skillCatalog;
         _workerSupervisor = workerSupervisor;
-        _outboxRetention = options.OutboxRetention;
-        _runIndexRetention = options.RunIndexRetention;
-        _historyCleanupInterval = options.HistoryCleanupInterval;
         _blobStore = new BlobStagingStore(
             options.DataDirectory,
             options.RuntimeLimits,
@@ -97,7 +91,13 @@ public sealed class LocalRuntime : IAsyncDisposable
             options.RuntimeLimits,
             _blobStore,
             options.WorkspaceInstructionsState);
-        _historyCleanupTask = CleanupSqliteHistoryAsync(_historyCleanupCancellation.Token);
+        _historyCleanupTask = new SqliteHistoryCleanupBackgroundService(
+                _databaseConnectionString,
+                options.OutboxRetention,
+                options.RunIndexRetention,
+                options.HistoryCleanupInterval,
+                _diagnosticLog)
+            .RunAsync(_historyCleanupCancellation.Token);
         RuntimeInstanceId = options.RuntimeInstanceId;
         WorkspaceRoot = options.WorkspaceRoot;
     }
@@ -929,44 +929,6 @@ public sealed class LocalRuntime : IAsyncDisposable
                     alwaysWrite: false,
                     exception: ex)
                 .ConfigureAwait(false);
-        }
-    }
-
-    private async Task CleanupSqliteHistoryAsync(CancellationToken ct)
-    {
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                try
-                {
-                    await SqliteHistoryCleanup.CleanupAsync(
-                            _databaseConnectionString,
-                            _outboxRetention,
-                            _runIndexRetention,
-                            SqliteWriteChannel.GetOrCreate(_databaseConnectionString),
-                            ct)
-                        .ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    await _diagnosticLog.TryWriteAsync(
-                            RuntimeDiagnosticLogLevel.Warning,
-                            "HistoryCleanupFailed",
-                            alwaysWrite: false,
-                            exception: ex)
-                        .ConfigureAwait(false);
-                }
-
-                await Task.Delay(_historyCleanupInterval, ct).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
         }
     }
 

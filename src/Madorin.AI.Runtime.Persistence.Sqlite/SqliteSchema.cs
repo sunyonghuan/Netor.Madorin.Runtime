@@ -5,7 +5,7 @@ namespace Madorin.AI.Runtime.Persistence.Sqlite;
 /// <summary>Creates and migrates the Runtime SQLite metadata schema.</summary>
 public static class SqliteSchema
 {
-    public const int CurrentVersion = 23;
+    public const int CurrentVersion = 24;
 
     private static readonly string[] RequiredTables =
     [
@@ -36,7 +36,7 @@ public static class SqliteSchema
         "idx_outbox_gsn",
         "idx_outbox_status",
         "idx_outbox_unacked_gsn",
-        "idx_outbox_acked_created",
+        "idx_outbox_acked_at",
         "idx_message_index_session_sequence",
         "idx_tool_intents_status",
         "idx_tool_intents_run",
@@ -163,7 +163,8 @@ public static class SqliteSchema
         ("work_step_attempts", "session_id"),
         ("tool_intents", "work_step_id"),
         ("tool_intents", "plan_version"),
-        ("sessions", "title")
+        ("sessions", "title"),
+        ("gsn_sequence", "last_acked_gsn")
     ];
 
     /// <summary>Applies connection settings and migrates the database to the current version.</summary>
@@ -345,6 +346,9 @@ public static class SqliteSchema
                     break;
                 case 23:
                     await ApplyVersionTwentyThreeAsync(conn, ct).ConfigureAwait(false);
+                    break;
+                case 24:
+                    await ApplyVersionTwentyFourAsync(conn, ct).ConfigureAwait(false);
                     break;
                 default:
                     throw new InvalidOperationException($"No migration is registered for schema version {version}.");
@@ -1617,6 +1621,41 @@ public static class SqliteSchema
 
             INSERT OR IGNORE INTO schema_versions(version, applied_at)
             VALUES(23, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            """;
+        await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        transaction.Commit();
+    }
+
+    private static async Task ApplyVersionTwentyFourAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        using var transaction = conn.BeginTransaction(deferred: false);
+        await AddColumnIfMissingAsync(
+            conn,
+            transaction,
+            "gsn_sequence",
+            "last_acked_gsn",
+            "INTEGER NOT NULL DEFAULT 0",
+            ct).ConfigureAwait(false);
+        await using var command = conn.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            UPDATE gsn_sequence
+            SET last_acked_gsn = MAX(
+                last_acked_gsn,
+                COALESCE((
+                    SELECT MAX(gsn)
+                    FROM event_outbox
+                    WHERE acked_at IS NOT NULL
+                ), 0))
+            WHERE id = 1;
+
+            DROP INDEX IF EXISTS idx_outbox_acked_created;
+            CREATE INDEX IF NOT EXISTS idx_outbox_acked_at
+            ON event_outbox(acked_at, id)
+            WHERE acked_at IS NOT NULL;
+
+            INSERT OR IGNORE INTO schema_versions(version, applied_at)
+            VALUES(24, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             """;
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         transaction.Commit();

@@ -45,7 +45,7 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
 
         var prune = database.Subcommands.Single(static command => command.Name == "prune");
         Assert.Contains(
-            "--outbox-retention-days",
+            "--outbox-retention-minutes",
             prune.Options.Select(static option => option.Name));
         Assert.Contains(
             "--run-index-retention-days",
@@ -1015,7 +1015,7 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
                     fixture.Workspace,
                     "--data-dir",
                     fixture.DataDirectory,
-                    "--outbox-retention-days",
+                    "--outbox-retention-minutes",
                     "1",
                     "--run-index-retention-days",
                     "30",
@@ -1033,6 +1033,9 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
             Assert.AreEqual(
                 1,
                 document.RootElement.GetProperty("data").GetProperty("deletedOutboxRows").GetInt32());
+            Assert.AreEqual(
+                1,
+                document.RootElement.GetProperty("data").GetProperty("outboxRetentionMinutes").GetInt32());
             var databasePath = Path.Combine(fixture.DataDirectory, "state.db");
             Assert.AreEqual(
                 0L,
@@ -1082,7 +1085,7 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
     [TestMethod]
     [DataRow(0)]
     [DataRow(-1)]
-    public async Task DbPrune_InvalidRetention_ReturnsInvalidArgumentsWithoutWriting(int days)
+    public async Task DbPrune_InvalidRetention_ReturnsInvalidArgumentsWithoutWriting(int minutes)
     {
         var fixture = await CreateFixtureAsync();
         try
@@ -1098,8 +1101,8 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
                     fixture.Workspace,
                     "--data-dir",
                     fixture.DataDirectory,
-                    "--outbox-retention-days",
-                    days.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "--outbox-retention-minutes",
+                    minutes.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     "--json"
                 ],
                 output,
