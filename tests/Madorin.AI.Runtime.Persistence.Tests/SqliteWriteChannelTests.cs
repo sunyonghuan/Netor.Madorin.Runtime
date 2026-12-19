@@ -624,6 +624,107 @@ public sealed class SqliteWriteChannelTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CleanupAsync_DeletesOutboxInBatches_WithOrWithoutQueue(bool useQueue)
+    {
+        var path = Path.Combine(
+            Path.GetTempPath(),
+            "madorin-history-cleanup-tests",
+            Guid.NewGuid().ToString("N") + ".db");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        try
+        {
+            var connectionString = $"Data Source={path};Pooling=False";
+            await using (var connection = new SqliteConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.CancellationToken);
+                await SqliteSchema.EnsureCreatedAsync(connection, TestContext.CancellationToken);
+                await using var command = connection.CreateCommand();
+                command.CommandText = """
+                    WITH digits(value) AS (
+                        VALUES(0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+                    ),
+                    numbers(value) AS (
+                        SELECT a.value + b.value * 10 + c.value * 100 + d.value * 1000
+                        FROM digits AS a
+                        CROSS JOIN digits AS b
+                        CROSS JOIN digits AS c
+                        CROSS JOIN digits AS d
+                    )
+                    INSERT INTO event_outbox(
+                        gsn,
+                        run_id,
+                        run_sequence,
+                        message_type,
+                        payload,
+                        status,
+                        created_at,
+                        acked_at)
+                    SELECT
+                        value + 1,
+                        'batch-old-' || value,
+                        0,
+                        'x',
+                        '{}',
+                        'acknowledged',
+                        '2020-01-01T00:00:00.0000000+00:00',
+                        '2020-01-01T00:00:00.0000000+00:00'
+                    FROM numbers
+                    WHERE value < 5001;
+
+                    INSERT INTO event_outbox(
+                        gsn,
+                        run_id,
+                        run_sequence,
+                        message_type,
+                        payload,
+                        status,
+                        created_at,
+                        acked_at)
+                    VALUES(
+                        100000,
+                        'batch-new',
+                        0,
+                        'x',
+                        '{}',
+                        'acknowledged',
+                        '2099-01-01T00:00:00.0000000+00:00',
+                        '2099-01-01T00:00:00.0000000+00:00');
+                    """;
+                await command.ExecuteNonQueryAsync(TestContext.CancellationToken);
+            }
+
+            var writeQueue = useQueue
+                ? SqliteWriteChannel.GetOrCreate(
+                    connectionString,
+                    batchSize: 64,
+                    flushInterval: TimeSpan.FromMilliseconds(10))
+                : null;
+            var result = await SqliteHistoryCleanup.CleanupAsync(
+                connectionString,
+                TimeSpan.FromDays(1),
+                TimeSpan.FromDays(1),
+                writeQueue,
+                TestContext.CancellationToken);
+
+            Assert.AreEqual(5001, result.DeletedOutboxRows);
+            Assert.AreEqual(
+                1L,
+                Scalar(
+                    path,
+                    "SELECT COUNT(*) FROM event_outbox WHERE run_id = 'batch-new';"));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            TryDelete(path);
+            TryDelete(path + "-wal");
+            TryDelete(path + "-shm");
+        }
+    }
+
+    [TestMethod]
     [Timeout(15_000, CooperativeCancellation = true)]
     public async Task ConversationStore_IndexWritesUseChannelWithoutBlockingAppend()
     {

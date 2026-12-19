@@ -9,6 +9,8 @@ namespace Madorin.AI.Runtime.Persistence.Sqlite;
 /// </summary>
 public static class SqliteHistoryCleanup
 {
+    private const int OutboxDeleteBatchSize = 5000;
+
     public static Task<SqliteHistoryCleanupResult> CleanupAsync(
         string connectionString,
         TimeSpan outboxRetention,
@@ -33,14 +35,11 @@ public static class SqliteHistoryCleanup
 
         if (writeQueue is not null)
         {
-            return await writeQueue.ExecuteAsync(
-                    (connection, transaction, token) => CleanupCoreAsync(
-                        connection,
-                        transaction,
-                        outboxCutoff,
-                        runCutoff,
-                        nowText,
-                        token),
+            return await CleanupWithQueueAsync(
+                    writeQueue,
+                    outboxCutoff,
+                    runCutoff,
+                    nowText,
                     ct)
                 .ConfigureAwait(false);
         }
@@ -48,40 +47,129 @@ public static class SqliteHistoryCleanup
         await using var connection = new SqliteConnection(connectionString);
         await connection.OpenAsync(ct).ConfigureAwait(false);
         await SqliteSchema.ConfigureConnectionAsync(connection, ct).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)await connection
-            .BeginTransactionAsync(ct)
-            .ConfigureAwait(false);
-        var result = await CleanupCoreAsync(
-                connection,
-                transaction,
-                outboxCutoff,
-                runCutoff,
-                nowText,
-                ct)
-            .ConfigureAwait(false);
-        await transaction.CommitAsync(ct).ConfigureAwait(false);
-        return result;
+        return await CleanupDirectAsync(
+            connection,
+            outboxCutoff,
+            runCutoff,
+            nowText,
+            ct).ConfigureAwait(false);
     }
 
-    private static async ValueTask<SqliteHistoryCleanupResult> CleanupCoreAsync(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
+    private static async Task<SqliteHistoryCleanupResult> CleanupWithQueueAsync(
+        SqliteWriteChannel writeQueue,
         string outboxCutoff,
         string runCutoff,
         string nowText,
         CancellationToken ct)
     {
-        var events = await DeleteAsync(
-            connection,
-            transaction,
-            """
-            DELETE FROM event_outbox
-            WHERE acked_at IS NOT NULL
-              AND created_at <= $cutoff;
-            """,
-            ("$cutoff", outboxCutoff),
-            ct).ConfigureAwait(false);
+        var deletedEvents = 0;
+        while (true)
+        {
+            var batch = await writeQueue.ExecuteAsync(
+                    (connection, transaction, token) => DeleteOutboxBatchAsync(
+                        connection,
+                        transaction,
+                        outboxCutoff,
+                        token),
+                    ct)
+                .ConfigureAwait(false);
+            deletedEvents = checked(deletedEvents + batch);
+            if (batch < OutboxDeleteBatchSize)
+            {
+                break;
+            }
+        }
 
+        var remaining = await writeQueue.ExecuteAsync(
+                (connection, transaction, token) => CleanupRemainingAsync(
+                    connection,
+                    transaction,
+                    runCutoff,
+                    nowText,
+                    token),
+                ct)
+            .ConfigureAwait(false);
+        return new SqliteHistoryCleanupResult(
+            deletedEvents,
+            remaining.Idempotency,
+            remaining.Runs);
+    }
+
+    private static async Task<SqliteHistoryCleanupResult> CleanupDirectAsync(
+        SqliteConnection connection,
+        string outboxCutoff,
+        string runCutoff,
+        string nowText,
+        CancellationToken ct)
+    {
+        var deletedEvents = 0;
+        while (true)
+        {
+            await using var transaction = (SqliteTransaction)await connection
+                .BeginTransactionAsync(ct)
+                .ConfigureAwait(false);
+            var batch = await DeleteOutboxBatchAsync(
+                    connection,
+                    transaction,
+                    outboxCutoff,
+                    ct)
+                .ConfigureAwait(false);
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            deletedEvents = checked(deletedEvents + batch);
+            if (batch < OutboxDeleteBatchSize)
+            {
+                break;
+            }
+        }
+
+        await using var remainingTransaction = (SqliteTransaction)await connection
+            .BeginTransactionAsync(ct)
+            .ConfigureAwait(false);
+        var remaining = await CleanupRemainingAsync(
+                connection,
+                remainingTransaction,
+                runCutoff,
+                nowText,
+                ct)
+            .ConfigureAwait(false);
+        await remainingTransaction.CommitAsync(ct).ConfigureAwait(false);
+        return new SqliteHistoryCleanupResult(
+            deletedEvents,
+            remaining.Idempotency,
+            remaining.Runs);
+    }
+
+    private static async ValueTask<int> DeleteOutboxBatchAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string outboxCutoff,
+        CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            DELETE FROM event_outbox
+            WHERE id IN (
+                SELECT id
+                FROM event_outbox
+                WHERE acked_at IS NOT NULL
+                  AND created_at <= $cutoff
+                ORDER BY created_at, id
+                LIMIT $batchSize
+            );
+            """;
+        command.Parameters.AddWithValue("$cutoff", outboxCutoff);
+        command.Parameters.AddWithValue("$batchSize", OutboxDeleteBatchSize);
+        return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<(int Idempotency, int Runs)> CleanupRemainingAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string runCutoff,
+        string nowText,
+        CancellationToken ct)
+    {
         var idempotency = await DeleteAsync(
             connection,
             transaction,
@@ -122,7 +210,7 @@ public static class SqliteHistoryCleanup
             ("$runCutoff", runCutoff),
             ct).ConfigureAwait(false);
 
-        return new SqliteHistoryCleanupResult(events, idempotency, runs);
+        return (idempotency, runs);
     }
 
     private static async Task<int> DeleteAsync(

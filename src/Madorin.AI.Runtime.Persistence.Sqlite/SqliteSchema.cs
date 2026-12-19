@@ -5,7 +5,7 @@ namespace Madorin.AI.Runtime.Persistence.Sqlite;
 /// <summary>Creates and migrates the Runtime SQLite metadata schema.</summary>
 public static class SqliteSchema
 {
-    public const int CurrentVersion = 22;
+    public const int CurrentVersion = 23;
 
     private static readonly string[] RequiredTables =
     [
@@ -36,6 +36,7 @@ public static class SqliteSchema
         "idx_outbox_gsn",
         "idx_outbox_status",
         "idx_outbox_unacked_gsn",
+        "idx_outbox_acked_created",
         "idx_message_index_session_sequence",
         "idx_tool_intents_status",
         "idx_tool_intents_run",
@@ -341,6 +342,9 @@ public static class SqliteSchema
                     break;
                 case 22:
                     await ApplyVersionTwentyTwoAsync(conn, ct).ConfigureAwait(false);
+                    break;
+                case 23:
+                    await ApplyVersionTwentyThreeAsync(conn, ct).ConfigureAwait(false);
                     break;
                 default:
                     throw new InvalidOperationException($"No migration is registered for schema version {version}.");
@@ -1596,6 +1600,23 @@ public static class SqliteSchema
 
             INSERT OR IGNORE INTO schema_versions(version, applied_at)
             VALUES(22, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            """;
+        await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        transaction.Commit();
+    }
+
+    private static async Task ApplyVersionTwentyThreeAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        using var transaction = conn.BeginTransaction(deferred: false);
+        await using var command = conn.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            CREATE INDEX IF NOT EXISTS idx_outbox_acked_created
+            ON event_outbox(created_at, id)
+            WHERE acked_at IS NOT NULL;
+
+            INSERT OR IGNORE INTO schema_versions(version, applied_at)
+            VALUES(23, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             """;
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         transaction.Commit();
