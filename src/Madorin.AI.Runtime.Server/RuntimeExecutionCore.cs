@@ -118,16 +118,20 @@ internal sealed class RuntimeExecutionCore(
 
         await using var repositoryConnection = await OpenDatabaseConnectionAsync(ct)
             .ConfigureAwait(false);
-        var repository = new SqliteSessionRepository(repositoryConnection);
+        var writeQueue = SqliteWriteChannel.GetOrCreate(repositoryConnection.ConnectionString);
+        var repository = new SqliteSessionRepository(
+            repositoryConnection,
+            writeQueue: writeQueue);
         await using var outboxConnection = await OpenDatabaseConnectionAsync(ct)
             .ConfigureAwait(false);
         using var outbox = new SqliteEventOutbox(
             outboxConnection,
             Path.Combine(_dataDirectory, "replay"),
-            SqliteEventOutbox.DefaultMaxReplayBytes);
+            SqliteEventOutbox.DefaultMaxReplayBytes,
+            writeQueue: writeQueue);
         await using var toolConnection = await OpenDatabaseConnectionAsync(ct)
             .ConfigureAwait(false);
-        using var toolStateStore = new SqliteToolIntentRepository(toolConnection);
+        using var toolStateStore = new SqliteToolIntentRepository(toolConnection, writeQueue);
         var scopeResolver = new BuiltinToolConsentScopeResolver();
         var authorizationService = new ToolAuthorizationService(
             toolStateStore,

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Collections.Concurrent;
 using Madorin.AI.Runtime.Persistence.Abstractions;
 using Microsoft.Data.Sqlite;
 
@@ -18,6 +19,7 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
     private const string SentStatus = "sent";
 
     private readonly SqliteConnection _connection;
+    private readonly SqliteWriteChannel? _writeQueue;
     private readonly SortedDictionary<long, MemoryReplayEntry> _memoryReplay = [];
     private readonly long _maxMemoryReplayBytes;
     private readonly string? _replayDirectory;
@@ -27,14 +29,20 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
     private long _memoryReplayBytes;
     private long _memorySpillCount;
     private long _replayBytes;
+    private readonly ConcurrentDictionary<string, long> _runSequences =
+        new(StringComparer.Ordinal);
+    private long _nextGsn;
+    private long _acknowledgedGsn;
 
     public SqliteEventOutbox(
         SqliteConnection connection,
         string? replayDirectory = null,
         long maxReplayBytes = DefaultMaxReplayBytes,
-        long maxMemoryReplayBytes = DefaultMaxMemoryReplayBytes)
+        long maxMemoryReplayBytes = DefaultMaxMemoryReplayBytes,
+        SqliteWriteChannel? writeQueue = null)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+        _writeQueue = writeQueue;
         _gate = SqliteConnectionSync.Get(_connection);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReplayBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxMemoryReplayBytes);
@@ -56,6 +64,7 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
             _maxMemoryReplayBytes,
             _maxReplayBytes);
         EventOutboxMetrics.RecordRetainedBytes(_memoryReplayBytes, _replayBytes);
+        TryLoadWatermarks();
     }
 
     public async Task<long> AppendAsync(
@@ -101,28 +110,22 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
     public long BackpressureCount => Interlocked.Read(ref _backpressureCount);
 
     /// <summary>Gets the next Run-local sequence for an out-of-band critical event.</summary>
-    public async Task<long> GetNextRunSequenceAsync(
+    public Task<long> GetNextRunSequenceAsync(
         string runId,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        ct.ThrowIfCancellationRequested();
+        if (_writeQueue is not null)
         {
-            await using var command = _connection.CreateCommand();
-            command.CommandText = """
-                SELECT COALESCE(MAX(run_sequence), -1) + 1
-                FROM event_outbox
-                WHERE run_id = $runId;
-                """;
-            command.Parameters.AddWithValue("$runId", runId);
-            var value = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            return Convert.ToInt64(value, CultureInfo.InvariantCulture);
+            return _writeQueue.GetNextRunSequenceAsync(runId, ct);
         }
-        finally
-        {
-            _gate.Release();
-        }
+
+        var next = _runSequences.TryGetValue(runId, out var current)
+            ? current + 1
+            : LoadNextRunSequence(runId);
+        _runSequences[runId] = next;
+        return Task.FromResult(next);
     }
 
     public async Task<bool> ContainsAsync(
@@ -168,6 +171,30 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
         int payloadBytes,
         CancellationToken ct)
     {
+        if (_writeQueue is not null)
+        {
+            var queuedAt = DateTimeOffset.UtcNow;
+            var queuedGsn = await _writeQueue.EnqueueSequencedAsync(
+                    gsn => new AppendWriteWork(
+                        gsn,
+                        runId,
+                        runSequence,
+                        messageType,
+                        payloadJson,
+                        queuedAt),
+                    ct)
+                .ConfigureAwait(false);
+
+            await WriteReplayCopyAsync(queuedGsn, payloadJson, payloadBytes, ct).ConfigureAwait(false);
+            CacheInMemory(
+                new OutboxEntry(queuedGsn, runId, runSequence, messageType, payloadJson)
+                {
+                    CreatedAt = queuedAt
+                },
+                payloadBytes);
+            return queuedGsn;
+        }
+
         using var transaction = _connection.BeginTransaction(deferred: false);
         var createdAt = DateTimeOffset.UtcNow;
 
@@ -233,6 +260,12 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
     public async Task MarkSentAsync(long gsn, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(gsn);
+        if (_writeQueue is not null)
+        {
+            _writeQueue.TryEnqueue(new MarkSentWriteWork(gsn));
+            return;
+        }
+
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -256,6 +289,30 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
     public async Task AcknowledgeAsync(long lastConfirmedGsn, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(lastConfirmedGsn);
+        if (_writeQueue is not null)
+        {
+            if (lastConfirmedGsn <= Volatile.Read(ref _acknowledgedGsn))
+            {
+                return;
+            }
+
+            var accepted = await _writeQueue.EnqueueAsync(
+                    new AcknowledgeWriteWork(
+                        lastConfirmedGsn,
+                        FormatTimestamp(DateTimeOffset.UtcNow)),
+                    ct)
+                .ConfigureAwait(false);
+            if (!accepted)
+            {
+                return;
+            }
+
+            AdvanceAcknowledgedGsn(lastConfirmedGsn);
+            DeleteMemoryReplayThrough(lastConfirmedGsn);
+            DeleteReplayCopiesThrough(lastConfirmedGsn);
+            return;
+        }
+
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -351,6 +408,150 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
     public void Dispose()
     {
         // 连接级闸门由 SqliteConnectionSync 持有，跨仓储共享，此处不 Dispose。
+    }
+
+    private void TryLoadWatermarks()
+    {
+        try
+        {
+            if (_writeQueue is null)
+            {
+                using (var gsnCommand = _connection.CreateCommand())
+                {
+                    gsnCommand.CommandText = "SELECT COALESCE(MAX(gsn), 0) FROM event_outbox;";
+                    var maxGsn = Convert.ToInt64(
+                        gsnCommand.ExecuteScalar(),
+                        CultureInfo.InvariantCulture);
+                    Interlocked.Exchange(ref _nextGsn, maxGsn);
+                }
+
+                using (var sequenceCommand = _connection.CreateCommand())
+                {
+                    sequenceCommand.CommandText =
+                        "SELECT run_id, MAX(run_sequence) FROM event_outbox GROUP BY run_id;";
+                    using var reader = sequenceCommand.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        _runSequences[reader.GetString(0)] = reader.GetInt64(1);
+                    }
+                }
+            }
+
+            using var ackCommand = _connection.CreateCommand();
+            ackCommand.CommandText =
+                "SELECT COALESCE(MAX(gsn), 0) FROM event_outbox WHERE acked_at IS NOT NULL;";
+            var acknowledged = Convert.ToInt64(
+                ackCommand.ExecuteScalar(),
+                CultureInfo.InvariantCulture);
+            Interlocked.Exchange(ref _acknowledgedGsn, acknowledged);
+        }
+        catch (SqliteException)
+        {
+        }
+    }
+
+    private long LoadNextRunSequence(string runId)
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = """
+            SELECT COALESCE(MAX(run_sequence), -1) + 1
+            FROM event_outbox
+            WHERE run_id = $runId;
+            """;
+        command.Parameters.AddWithValue("$runId", runId);
+        return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private sealed class AppendWriteWork(
+        long gsn,
+        string runId,
+        long runSequence,
+        string messageType,
+        string payloadJson,
+        DateTimeOffset createdAt) : SqliteWriteWork
+    {
+        public override long? AllocatedGsn => gsn;
+
+        public override async ValueTask ExecuteAsync(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            CancellationToken ct = default)
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                INSERT OR IGNORE INTO event_outbox(
+                    gsn,
+                    run_id,
+                    run_sequence,
+                    message_type,
+                    payload,
+                    status,
+                    created_at)
+                VALUES(
+                    $gsn,
+                    $runId,
+                    $runSequence,
+                    $messageType,
+                    $payload,
+                    $status,
+                    $createdAt);
+                """;
+            command.Parameters.AddWithValue("$gsn", gsn);
+            command.Parameters.AddWithValue("$runId", runId);
+            command.Parameters.AddWithValue("$runSequence", runSequence);
+            command.Parameters.AddWithValue("$messageType", messageType);
+            command.Parameters.AddWithValue("$payload", payloadJson);
+            command.Parameters.AddWithValue("$status", PendingStatus);
+            command.Parameters.AddWithValue("$createdAt", FormatTimestamp(createdAt));
+            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class MarkSentWriteWork(long gsn) : SqliteWriteWork
+    {
+        public override async ValueTask ExecuteAsync(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            CancellationToken ct = default)
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE event_outbox
+                SET status = $sent
+                WHERE gsn = $gsn AND status = $pending;
+                """;
+            command.Parameters.AddWithValue("$sent", SentStatus);
+            command.Parameters.AddWithValue("$pending", PendingStatus);
+            command.Parameters.AddWithValue("$gsn", gsn);
+            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class AcknowledgeWriteWork(
+        long lastConfirmedGsn,
+        string acknowledgedAt) : SqliteWriteWork
+    {
+        public override async ValueTask ExecuteAsync(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            CancellationToken ct = default)
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE event_outbox
+                SET status = $acknowledged,
+                    acked_at = $ackedAt
+                WHERE gsn <= $lastConfirmedGsn
+                  AND acked_at IS NULL;
+                """;
+            command.Parameters.AddWithValue("$acknowledged", AcknowledgedStatus);
+            command.Parameters.AddWithValue("$ackedAt", acknowledgedAt);
+            command.Parameters.AddWithValue("$lastConfirmedGsn", lastConfirmedGsn);
+            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
     }
 
     private static string FormatTimestamp(DateTimeOffset value) =>
@@ -477,6 +678,15 @@ public sealed class SqliteEventOutbox : IEventOutbox, IDisposable
     {
         Interlocked.Increment(ref _backpressureCount);
         EventOutboxMetrics.RecordBackpressure(tier, reason);
+    }
+
+    private void AdvanceAcknowledgedGsn(long value)
+    {
+        long current;
+        while (value > (current = Volatile.Read(ref _acknowledgedGsn))
+               && Interlocked.CompareExchange(ref _acknowledgedGsn, value, current) != current)
+        {
+        }
     }
 
     private sealed record MemoryReplayEntry(OutboxEntry Entry, int PayloadBytes);

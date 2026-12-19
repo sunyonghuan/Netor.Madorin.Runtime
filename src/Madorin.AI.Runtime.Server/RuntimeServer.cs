@@ -45,6 +45,9 @@ public sealed class RuntimeServer : IAsyncDisposable
     private readonly TimeSpan _handshakeClockSkew;
     private readonly int _heartbeatIntervalSeconds;
     private readonly TimeSpan _hostLeaseTimeout;
+    private readonly TimeSpan _outboxRetention;
+    private readonly TimeSpan _runIndexRetention;
+    private readonly TimeSpan _historyCleanupInterval;
     private readonly RuntimeLimits _limits;
     private readonly Func<NextTurnSelection, IRuntimeProviderAdapter>? _providerResolver;
     private readonly SessionCompactionService _compactionService;
@@ -97,6 +100,9 @@ public sealed class RuntimeServer : IAsyncDisposable
         _handshakeClockSkew = options.HandshakeClockSkew;
         _heartbeatIntervalSeconds = options.HeartbeatIntervalSeconds;
         _hostLeaseTimeout = options.HostLeaseTimeout;
+        _outboxRetention = options.OutboxRetention;
+        _runIndexRetention = options.RunIndexRetention;
+        _historyCleanupInterval = options.HistoryCleanupInterval;
         _limits = options.BlobLimits;
         _workerSupervisor = options.WorkerSupervisor ?? new ProviderWorkerSupervisor(
             workerLog: line => ProviderWorkerLog.Write(diagnosticLog, line));
@@ -236,6 +242,15 @@ public sealed class RuntimeServer : IAsyncDisposable
                 nameof(options),
                 options.HostLeaseTimeout,
                 "The host lease timeout must be positive.");
+        }
+
+        if (options.OutboxRetention <= TimeSpan.Zero
+            || options.RunIndexRetention <= TimeSpan.Zero
+            || options.HistoryCleanupInterval <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                "History retention and cleanup interval must be positive.");
         }
         ArgumentNullException.ThrowIfNull(options.TimeProvider);
         if (!Enum.IsDefined(options.MinimumLogLevel))
@@ -405,6 +420,7 @@ public sealed class RuntimeServer : IAsyncDisposable
                     stoppingToken),
                 MonitorHostLeasesAsync(stoppingToken),
                 ReconcilePendingTerminalRunsAsync(stoppingToken),
+                CleanupSqliteHistoryAsync(stoppingToken),
                 _fatalSignal.Task
             };
 
@@ -572,11 +588,15 @@ public sealed class RuntimeServer : IAsyncDisposable
                 sessionRegistered = true;
                 await using var repositoryConnection = await OpenDatabaseConnectionAsync(ct)
                     .ConfigureAwait(false);
-                var repository = new SqliteSessionRepository(repositoryConnection);
+                var repository = new SqliteSessionRepository(
+                    repositoryConnection,
+                    writeQueue: SqliteWriteChannel.GetOrCreate(repositoryConnection.ConnectionString));
                 await using var outboxConnection = await OpenDatabaseConnectionAsync(ct)
                     .ConfigureAwait(false);
                 using var outbox = CreateEventOutbox(outboxConnection);
-                using var toolStateStore = new SqliteToolIntentRepository(repositoryConnection);
+                using var toolStateStore = new SqliteToolIntentRepository(
+                    repositoryConnection,
+                    SqliteWriteChannel.GetOrCreate(repositoryConnection.ConnectionString));
                 var authorizationService = new ToolAuthorizationService(
                     toolStateStore,
                     RuntimeToolPolicy.CreateRestricted(WorkspaceRoot),
@@ -2680,7 +2700,9 @@ public sealed class RuntimeServer : IAsyncDisposable
         {
             await using var dispatchConnection = await OpenDatabaseConnectionAsync(ct)
                 .ConfigureAwait(false);
-            var runRepository = new SqliteSessionRepository(dispatchConnection);
+            var runRepository = new SqliteSessionRepository(
+                dispatchConnection,
+                writeQueue: SqliteWriteChannel.GetOrCreate(dispatchConnection.ConnectionString));
             using var dispatchOutbox = CreateEventOutbox(dispatchConnection);
             var lastPendingDispatchTick = Environment.TickCount64;
             await foreach (var envelope in _executionCore.RunAsync(
@@ -2984,7 +3006,9 @@ public sealed class RuntimeServer : IAsyncDisposable
                 repositoryConnection,
                 pending.SessionId,
                 pending.MeetingStatus).ConfigureAwait(false);
-            var repository = new SqliteSessionRepository(repositoryConnection);
+            var repository = new SqliteSessionRepository(
+                repositoryConnection,
+                writeQueue: SqliteWriteChannel.GetOrCreate(repositoryConnection.ConnectionString));
             var gsn = await repository.TryCommitTerminalRunAsync(
                 pending.RunId,
                 pending.Status,
@@ -3024,7 +3048,10 @@ public sealed class RuntimeServer : IAsyncDisposable
         {
             await using var connection = await OpenDatabaseConnectionAsync(CancellationToken.None)
                 .ConfigureAwait(false);
-            await new SqliteSessionRepository(connection).UpdateRunProgressAsync(
+            await new SqliteSessionRepository(
+                connection,
+                writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString))
+                .UpdateRunProgressAsync(
                 runId,
                 RunStatus.Persisting,
                 "persisting",
@@ -3048,6 +3075,47 @@ public sealed class RuntimeServer : IAsyncDisposable
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                 await ReconcilePendingTerminalRunsOnceAsync().ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task CleanupSqliteHistoryAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                if (_activeRuns.IsEmpty)
+                {
+                    try
+                    {
+                        await SqliteHistoryCleanup.CleanupAsync(
+                                _databaseConnectionString,
+                                _outboxRetention,
+                                _runIndexRetention,
+                                SqliteWriteChannel.GetOrCreate(_databaseConnectionString),
+                                ct)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        await _diagnosticLog.TryWriteAsync(
+                                RuntimeDiagnosticLogLevel.Warning,
+                                "HistoryCleanupFailed",
+                                alwaysWrite: false,
+                                exception: ex)
+                            .ConfigureAwait(false);
+                    }
+                }
+
+                await Task.Delay(_historyCleanupInterval, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -3318,7 +3386,8 @@ public sealed class RuntimeServer : IAsyncDisposable
         new(
             connection,
             Path.Combine(_dataDirectory, "replay"),
-            SqliteEventOutbox.DefaultMaxReplayBytes);
+            SqliteEventOutbox.DefaultMaxReplayBytes,
+            writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
 
     private RuntimeLimits CreateNegotiatedLimits(bool supportsStage5) =>
         _limits with

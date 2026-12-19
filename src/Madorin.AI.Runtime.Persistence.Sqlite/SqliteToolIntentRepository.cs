@@ -8,7 +8,7 @@ using Microsoft.Data.Sqlite;
 
 namespace Madorin.AI.Runtime.Persistence.Sqlite;
 
-public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IToolStateStore, IDisposable
+public sealed class SqliteToolIntentRepository : IToolStateStore, IDisposable
 {
     private const string PendingStatus = "pending";
     private const string IntentSelectSql = """
@@ -75,10 +75,23 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
         FROM tool_grants
         """;
 
-    private readonly SqliteConnection _connection = connection
-        ?? throw new ArgumentNullException(nameof(connection));
-    private readonly SemaphoreSlim _gate = SqliteConnectionSync.Get(
-        connection ?? throw new ArgumentNullException(nameof(connection)));
+    private static readonly TimeSpan OverlayTtl = TimeSpan.FromMinutes(10);
+
+    private readonly SqliteConnection _connection;
+    private readonly SemaphoreSlim _gate;
+    private readonly SqliteMemoryOverlay _overlay;
+    private readonly SqliteWriteChannel? _writeQueue;
+
+    public SqliteToolIntentRepository(
+        SqliteConnection connection,
+        SqliteWriteChannel? writeQueue = null)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        _connection = connection;
+        _gate = SqliteConnectionSync.Get(connection);
+        _overlay = SqliteMemoryOverlay.ForDataSource(connection.DataSource);
+        _writeQueue = writeQueue;
+    }
 
     public async Task<bool> InsertPendingAsync(
         string callId,
@@ -129,10 +142,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
             throw new ArgumentException("A tool intent cannot be completed as pending.", nameof(status));
         }
 
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 UPDATE tool_intents
                 SET status = $status,
@@ -148,16 +161,15 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
             command.Parameters.AddWithValue("$completedAt", FormatTimestamp(DateTimeOffset.UtcNow));
             command.Parameters.AddWithValue("$callId", callId);
             command.Parameters.AddWithValue("$pending", PendingStatus);
-            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+            if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
             {
                 throw new InvalidOperationException(
                     $"Tool intent '{callId}' is missing or is no longer pending.");
             }
-        }
-        finally
-        {
-            _gate.Release();
-        }
+
+            return true;
+        }, ct).ConfigureAwait(false);
+        _overlay.Remove(IntentKey(callId));
     }
 
     public async Task<ToolIntentRecord?> GetByCallIdAsync(
@@ -204,10 +216,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
             throw new ArgumentException("A new tool intent must be pending.", nameof(intent));
         }
 
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var inserted = await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 INSERT OR IGNORE INTO tool_intents(
                     call_id,
@@ -269,12 +281,14 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
                     $planVersion);
                 """;
             BindIntent(command, intent);
-            return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
-        }
-        finally
+            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1;
+        }, ct).ConfigureAwait(false);
+        if (inserted)
         {
-            _gate.Release();
+            _overlay.Set(IntentKey(intent.CallId), intent, OverlayTtl);
         }
+
+        return inserted;
     }
 
     public async Task<ToolIntentState?> GetIntentAsync(
@@ -282,24 +296,48 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(callId);
+        if (_overlay.TryGet(IntentKey(callId), out ToolIntentState overlayIntent))
+        {
+            return overlayIntent;
+        }
+
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             await using var command = _connection.CreateCommand();
-            command.CommandText = $"""
-                {IntentSelectSql}
-                WHERE call_id = $callId;
-                """;
-            command.Parameters.AddWithValue("$callId", callId);
-            await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            return await reader.ReadAsync(ct).ConfigureAwait(false)
-                ? ReadIntent(reader)
-                : null;
+            return await ReadIntentCoreAsync(callId, ct).ConfigureAwait(false);
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    private async Task<ToolIntentState?> ReadIntentCoreAsync(
+        string callId,
+        CancellationToken ct)
+    {
+        return await ReadIntentCoreAsync(_connection, transaction: null, callId, ct)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<ToolIntentState?> ReadIntentCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string callId,
+        CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"""
+            {IntentSelectSql}
+            WHERE call_id = $callId;
+            """;
+        command.Parameters.AddWithValue("$callId", callId);
+        await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await reader.ReadAsync(ct).ConfigureAwait(false)
+            ? ReadIntent(reader)
+            : null;
     }
 
     public async Task<ToolIntentState?> GetCompletedWorkStepIntentAsync(
@@ -423,10 +461,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(callId);
         ArgumentException.ThrowIfNullOrWhiteSpace(grantId);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var updatedIntent = await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 UPDATE tool_intents
                 SET status = 'sent',
@@ -442,12 +480,17 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
                 "$approvalRequestId",
                 DbValue(approvalRequestId));
             command.Parameters.AddWithValue("$sentAt", FormatTimestamp(sentAt));
-            return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
-        }
-        finally
+            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1
+                ? await ReadIntentCoreAsync(connection, transaction, callId, token)
+                    .ConfigureAwait(false)
+                : null;
+        }, ct).ConfigureAwait(false);
+        if (updatedIntent is not null)
         {
-            _gate.Release();
+            _overlay.Set(IntentKey(callId), updatedIntent, OverlayTtl);
         }
+
+        return updatedIntent is not null;
     }
 
     public async Task<bool> TryCompleteIntentAsync(
@@ -461,10 +504,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
             throw new ArgumentException("A tool intent completion must be terminal or unknown.", nameof(completion));
         }
 
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var updatedIntent = await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 UPDATE tool_intents
                 SET status = $status,
@@ -493,12 +536,21 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
             command.Parameters.AddWithValue("$errorMessage", DbValue(completion.ErrorMessage));
             command.Parameters.AddWithValue("$resultVisible", completion.IsResultVisible ? 1 : 0);
             command.Parameters.AddWithValue("$completedAt", FormatTimestamp(completion.CompletedAt));
-            return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
-        }
-        finally
+            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1
+                ? await ReadIntentCoreAsync(
+                        connection,
+                        transaction,
+                        completion.CallId,
+                        token)
+                    .ConfigureAwait(false)
+                : null;
+        }, ct).ConfigureAwait(false);
+        if (updatedIntent is not null)
         {
-            _gate.Release();
+            _overlay.Set(IntentKey(completion.CallId), updatedIntent, OverlayTtl);
         }
+
+        return updatedIntent is not null;
     }
 
     public async Task UpsertGrantAsync(
@@ -507,10 +559,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
     {
         ArgumentNullException.ThrowIfNull(grant);
         ValidateGrant(grant);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var persistedGrant = await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 INSERT OR IGNORE INTO tool_grants(
                     grant_id,
@@ -574,22 +626,26 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
                     $commandWorkingDirectory);
                 """;
             BindGrant(command, grant);
-            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1)
+            if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1)
             {
-                return;
+                return grant;
             }
 
-            var existing = await ReadGrantByIdCoreAsync(grant.GrantId, ct).ConfigureAwait(false);
+            var existing = await ReadGrantByIdCoreAsync(
+                    connection,
+                    transaction,
+                    grant.GrantId,
+                    token)
+                .ConfigureAwait(false);
             if (existing is null || !GrantEquivalent(existing, grant))
             {
                 throw new InvalidOperationException(
                     $"Grant id '{grant.GrantId}' is already bound to different content.");
             }
-        }
-        finally
-        {
-            _gate.Release();
-        }
+
+            return existing;
+        }, ct).ConfigureAwait(false);
+        _overlay.Set(GrantKey(grant.GrantId), persistedGrant, OverlayTtl);
     }
 
     public async Task<ToolGrantState?> GetGrantAsync(
@@ -597,6 +653,11 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(grantId);
+        if (_overlay.TryGet(GrantKey(grantId), out ToolGrantState overlayGrant))
+        {
+            return overlayGrant;
+        }
+
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -650,11 +711,9 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(grantId);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var affected = await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            using var transaction = _connection.BeginTransaction(deferred: false);
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = revokeDescendants
                 ? """
@@ -682,14 +741,21 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
             command.Parameters.AddWithValue("$grantId", grantId);
             command.Parameters.AddWithValue("$revokedAt", FormatTimestamp(revokedAt));
             command.Parameters.AddWithValue("$reason", DbValue(reason));
-            var affected = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            transaction.Commit();
-            return affected;
-        }
-        finally
+            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }, ct).ConfigureAwait(false);
+        if (revokeDescendants)
         {
-            _gate.Release();
+            foreach (var overlayKey in _overlay.KeysStartingWith("grant:"))
+            {
+                _overlay.Remove(overlayKey);
+            }
         }
+        else
+        {
+            _overlay.Remove(GrantKey(grantId));
+        }
+
+        return affected;
     }
 
     public async Task SaveApprovalAsync(
@@ -698,10 +764,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
     {
         ArgumentNullException.ThrowIfNull(approval);
         ValidateApproval(approval);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 INSERT INTO tool_approvals(
                     approval_request_id,
@@ -757,16 +823,15 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
                 approval.DecidedAt is { } decidedAt
                     ? FormatTimestamp(decidedAt)
                     : DBNull.Value);
-            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+            if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
             {
                 throw new InvalidOperationException(
                     $"Approval id '{approval.ApprovalRequestId}' is bound to another request.");
             }
-        }
-        finally
-        {
-            _gate.Release();
-        }
+
+            return true;
+        }, ct).ConfigureAwait(false);
+        _overlay.Set(ApprovalKey(approval.ApprovalRequestId), approval, OverlayTtl);
     }
 
     public async Task<ToolApprovalState?> GetApprovalAsync(
@@ -774,6 +839,11 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(approvalRequestId);
+        if (_overlay.TryGet(ApprovalKey(approvalRequestId), out ToolApprovalState overlayApproval))
+        {
+            return overlayApproval;
+        }
+
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -827,10 +897,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
     {
         ArgumentNullException.ThrowIfNull(audit);
         ValidateAudit(audit);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 INSERT INTO tool_audit(
                     audit_id,
@@ -920,12 +990,9 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
                 audit.DurationMilliseconds is { } durationMilliseconds
                     ? durationMilliseconds
                     : DBNull.Value);
-            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _gate.Release();
-        }
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            return true;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task CompleteAuditAsync(
@@ -937,10 +1004,10 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(auditId);
         ArgumentException.ThrowIfNullOrWhiteSpace(status);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            await using var command = _connection.CreateCommand();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 UPDATE tool_audit
                 SET status = $status,
@@ -958,23 +1025,32 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
             command.Parameters.AddWithValue("$status", status);
             command.Parameters.AddWithValue("$resultHash", DbValue(resultHash));
             command.Parameters.AddWithValue("$completedAt", FormatTimestamp(completedAt));
-            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+            if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
             {
                 throw new InvalidOperationException(
                     $"Tool audit '{auditId}' is missing or already complete.");
             }
-        }
-        finally
-        {
-            _gate.Release();
-        }
+
+            return true;
+        }, ct).ConfigureAwait(false);
     }
 
     private async Task<ToolGrantState?> ReadGrantByIdCoreAsync(
         string grantId,
         CancellationToken ct)
     {
-        await using var command = _connection.CreateCommand();
+        return await ReadGrantByIdCoreAsync(_connection, transaction: null, grantId, ct)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<ToolGrantState?> ReadGrantByIdCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string grantId,
+        CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = $"""
             {GrantSelectSql}
             WHERE grant_id = $grantId;
@@ -1344,7 +1420,36 @@ public sealed class SqliteToolIntentRepository(SqliteConnection connection) : IT
     private static string? GetNullableString(SqliteDataReader reader, int ordinal) =>
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
 
+    private static string IntentKey(string callId) => "intent:" + callId;
+
+    private static string GrantKey(string grantId) => "grant:" + grantId;
+
+    private static string ApprovalKey(string approvalRequestId) => "approval:" + approvalRequestId;
+
     private static object DbValue(string? value) => (object?)value ?? DBNull.Value;
+
+    private async Task<T> ExecuteWriteAsync<T>(
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask<T>> operation,
+        CancellationToken ct)
+    {
+        if (_writeQueue is not null)
+        {
+            return await _writeQueue.ExecuteAsync(operation, ct).ConfigureAwait(false);
+        }
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var transaction = _connection.BeginTransaction(deferred: false);
+            var result = await operation(_connection, transaction, ct).ConfigureAwait(false);
+            transaction.Commit();
+            return result;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     public void Dispose()
     {

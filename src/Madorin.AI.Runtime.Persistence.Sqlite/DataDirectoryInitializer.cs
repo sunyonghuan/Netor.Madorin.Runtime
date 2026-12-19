@@ -51,7 +51,9 @@ public static class DataDirectoryInitializer
             }
 
             await SqliteSchema.EnsureCreatedAsync(connection, ct).ConfigureAwait(false);
-            var repository = new SqliteSessionRepository(connection);
+            var repository = new SqliteSessionRepository(
+                connection,
+                writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
             await repository.MarkInterruptedAsync(ct).ConfigureAwait(false);
             var wal = await CheckpointWalAsync(connection, ct).ConfigureAwait(false);
             var permanentRunningCount = await CountPermanentRunningAsync(connection, ct)

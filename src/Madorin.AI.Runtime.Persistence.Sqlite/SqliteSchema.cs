@@ -5,7 +5,7 @@ namespace Madorin.AI.Runtime.Persistence.Sqlite;
 /// <summary>Creates and migrates the Runtime SQLite metadata schema.</summary>
 public static class SqliteSchema
 {
-    public const int CurrentVersion = 21;
+    public const int CurrentVersion = 22;
 
     private static readonly string[] RequiredTables =
     [
@@ -35,6 +35,7 @@ public static class SqliteSchema
         "idx_runs_progress",
         "idx_outbox_gsn",
         "idx_outbox_status",
+        "idx_outbox_unacked_gsn",
         "idx_message_index_session_sequence",
         "idx_tool_intents_status",
         "idx_tool_intents_run",
@@ -338,6 +339,9 @@ public static class SqliteSchema
                 case 21:
                     await ApplyVersionTwentyOneAsync(conn, ct).ConfigureAwait(false);
                     break;
+                case 22:
+                    await ApplyVersionTwentyTwoAsync(conn, ct).ConfigureAwait(false);
+                    break;
                 default:
                     throw new InvalidOperationException($"No migration is registered for schema version {version}.");
             }
@@ -359,7 +363,7 @@ public static class SqliteSchema
         }
     }
 
-    private static async Task ConfigureConnectionAsync(SqliteConnection conn, CancellationToken ct)
+    internal static async Task ConfigureConnectionAsync(SqliteConnection conn, CancellationToken ct)
     {
         await using var journalCommand = conn.CreateCommand();
         journalCommand.CommandText = "PRAGMA journal_mode = WAL;";
@@ -1575,6 +1579,23 @@ public static class SqliteSchema
         command.CommandText = """
             INSERT OR IGNORE INTO schema_versions(version, applied_at)
             VALUES(21, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            """;
+        await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        transaction.Commit();
+    }
+
+    private static async Task ApplyVersionTwentyTwoAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        using var transaction = conn.BeginTransaction(deferred: false);
+        await using var command = conn.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            CREATE INDEX IF NOT EXISTS idx_outbox_unacked_gsn
+            ON event_outbox(gsn)
+            WHERE acked_at IS NULL;
+
+            INSERT OR IGNORE INTO schema_versions(version, applied_at)
+            VALUES(22, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             """;
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         transaction.Commit();

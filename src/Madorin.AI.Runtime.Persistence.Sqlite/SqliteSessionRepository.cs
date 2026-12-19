@@ -17,21 +17,23 @@ public sealed class SqliteSessionRepository : ISessionRepository
     private const string PendingWorkStepStatus = "pending";
     private const string RunningWorkStepStatus = "running";
     private const string SucceededToolIntentStatus = "succeeded";
+    private static readonly TimeSpan RunOverlayTtl = TimeSpan.FromMinutes(10);
 
     private readonly SqliteConnection _connection;
     private readonly SqliteSessionRepositoryOptions _options;
-
-    public SqliteSessionRepository(SqliteConnection conn)
-        : this(conn, options: null)
-    {
-    }
+    private readonly SqliteWriteChannel? _writeQueue;
+    private readonly SqliteMemoryOverlay _overlay;
+    private int _runOverlayGeneration;
 
     public SqliteSessionRepository(
         SqliteConnection conn,
-        SqliteSessionRepositoryOptions? options)
+        SqliteSessionRepositoryOptions? options = null,
+        SqliteWriteChannel? writeQueue = null)
     {
         _connection = conn ?? throw new ArgumentNullException(nameof(conn));
         _options = options ?? new SqliteSessionRepositoryOptions();
+        _writeQueue = writeQueue;
+        _overlay = SqliteMemoryOverlay.ForDataSource(_connection.DataSource);
     }
 
     public SqliteConnection Connection => _connection;
@@ -55,22 +57,23 @@ public sealed class SqliteSessionRepository : ISessionRepository
         var now = DateTimeOffset.UtcNow;
         var nowText = FormatTimestamp(now);
 
-        using var transaction = _connection.BeginTransaction(deferred: false);
-        var existing = await GetSessionIdempotencyAsync(
-            idempotencyKey,
-            now,
-            transaction,
-            ct).ConfigureAwait(false);
-        if (existing is not null)
+        return await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            ValidateRequestHash(existing.Value.RequestHash, requestHash, "Session");
-            transaction.Commit();
-            return existing.Value.SessionId;
-        }
+            var existing = await GetSessionIdempotencyAsync(
+                    connection,
+                    idempotencyKey,
+                    now,
+                    transaction,
+                    token)
+                .ConfigureAwait(false);
+            if (existing is not null)
+            {
+                ValidateRequestHash(existing.Value.RequestHash, requestHash, "Session");
+                return existing.Value.SessionId;
+            }
 
-        var sessionId = Guid.NewGuid().ToString("N");
-        await using (var command = _connection.CreateCommand())
-        {
+            var sessionId = Guid.NewGuid().ToString("N");
+            await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
                 INSERT INTO sessions(session_id, mode, status, created_at, updated_at)
@@ -86,11 +89,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
             command.Parameters.AddWithValue("$key", idempotencyKey);
             command.Parameters.AddWithValue("$expiresAt", FormatTimestamp(now + keyRetention));
             command.Parameters.AddWithValue("$requestHash", (object?)requestHash ?? DBNull.Value);
-            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        transaction.Commit();
-        return sessionId;
+            return sessionId;
+        }, ct).ConfigureAwait(false);
     }
 
     public Task<string> CreateRunAsync(
@@ -113,36 +115,41 @@ public sealed class SqliteSessionRepository : ISessionRepository
         var now = DateTimeOffset.UtcNow;
         var nowText = FormatTimestamp(now);
 
-        using var transaction = _connection.BeginTransaction(deferred: false);
-        var existing = await GetRunIdempotencyAsync(
-            runIdempotencyKey,
-            now,
-            transaction,
-            ct).ConfigureAwait(false);
-        if (existing is not null)
+        return await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            if (!string.Equals(existing.Value.SessionId, sessionId, StringComparison.Ordinal))
+            var existing = await GetRunIdempotencyAsync(
+                    connection,
+                    runIdempotencyKey,
+                    now,
+                    transaction,
+                    token)
+                .ConfigureAwait(false);
+            if (existing is not null)
             {
-                throw new InvalidOperationException(
-                    "The Run idempotency key is already bound to another Session.");
+                if (!string.Equals(existing.Value.SessionId, sessionId, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        "The Run idempotency key is already bound to another Session.");
+                }
+
+                ValidateRequestHash(existing.Value.RequestHash, requestHash, "Run");
+                return existing.Value.RunId;
             }
 
-            ValidateRequestHash(existing.Value.RequestHash, requestHash, "Run");
+            if (!await SessionExistsAsync(connection, sessionId, transaction, token)
+                    .ConfigureAwait(false))
+            {
+                throw new KeyNotFoundException($"Session '{sessionId}' was not found.");
+            }
 
-            transaction.Commit();
-            return existing.Value.RunId;
-        }
-
-        if (!await SessionExistsAsync(sessionId, transaction, ct).ConfigureAwait(false))
-        {
-            throw new KeyNotFoundException($"Session '{sessionId}' was not found.");
-        }
-
-        var runSequence = await GetNextRunSequenceAsync(sessionId, transaction, ct)
-            .ConfigureAwait(false);
-        var runId = Guid.NewGuid().ToString("N");
-        await using (var command = _connection.CreateCommand())
-        {
+            var runSequence = await GetNextRunSequenceAsync(
+                    connection,
+                    sessionId,
+                    transaction,
+                    token)
+                .ConfigureAwait(false);
+            var runId = Guid.NewGuid().ToString("N");
+            await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
                 INSERT INTO runs(
@@ -168,11 +175,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
             command.Parameters.AddWithValue("$key", runIdempotencyKey);
             command.Parameters.AddWithValue("$expiresAt", FormatTimestamp(now + keyRetention));
             command.Parameters.AddWithValue("$requestHash", (object?)requestHash ?? DBNull.Value);
-            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        transaction.Commit();
-        return runId;
+            return runId;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task<RunStatus> GetRunStatusAsync(
@@ -180,6 +186,11 @@ public sealed class SqliteSessionRepository : ISessionRepository
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        if (_overlay.TryGet(RunKey(runId), out RunOverlay overlay))
+        {
+            return overlay.Status;
+        }
+
         await using var command = _connection.CreateCommand();
         command.CommandText = "SELECT status FROM runs WHERE run_id = $runId;";
         command.Parameters.AddWithValue("$runId", runId);
@@ -210,37 +221,111 @@ public sealed class SqliteSessionRepository : ISessionRepository
             throw new ArgumentOutOfRangeException(nameof(lastRunSequence));
         }
 
-        var updatedAt = FormatTimestamp(DateTimeOffset.UtcNow);
-        await using var command = _connection.CreateCommand();
-        command.CommandText = """
-            UPDATE runs
-            SET status = $status,
-                phase = $phase,
-                current_step = $currentStep,
-                completed_units = $completedUnits,
-                total_units = $totalUnits,
-                last_run_sequence = CASE
-                    WHEN $lastRunSequence IS NULL THEN last_run_sequence
-                    WHEN $lastRunSequence > last_run_sequence THEN $lastRunSequence
-                    ELSE last_run_sequence
-                END,
-                error_json = COALESCE($errorJson, error_json),
-                updated_at = $updatedAt
-            WHERE run_id = $runId;
-            """;
-        command.Parameters.AddWithValue("$status", status.ToString());
-        command.Parameters.AddWithValue("$phase", (object?)phase ?? DBNull.Value);
-        command.Parameters.AddWithValue("$currentStep", (object?)currentStep ?? DBNull.Value);
-        command.Parameters.AddWithValue("$completedUnits", (object?)completedUnits ?? DBNull.Value);
-        command.Parameters.AddWithValue("$totalUnits", (object?)totalUnits ?? DBNull.Value);
-        command.Parameters.AddWithValue("$lastRunSequence", (object?)lastRunSequence ?? DBNull.Value);
-        command.Parameters.AddWithValue("$errorJson", (object?)errorJson ?? DBNull.Value);
-        command.Parameters.AddWithValue("$updatedAt", updatedAt);
-        command.Parameters.AddWithValue("$runId", runId);
-        if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+        var now = DateTimeOffset.UtcNow;
+        if (!_overlay.TryGet(RunKey(runId), out RunOverlay current)
+            || !TryApplyProgress(
+                runId,
+                current,
+                status,
+                phase,
+                currentStep,
+                completedUnits,
+                totalUnits,
+                lastRunSequence,
+                errorJson,
+                now,
+                out var updatedOverlay))
         {
-            throw new KeyNotFoundException($"Run '{runId}' was not found.");
+            var persisted = await GetRunSnapshotAsync(runId, ct).ConfigureAwait(false)
+                ?? throw new KeyNotFoundException($"Run '{runId}' was not found.");
+            if (!TryApplyProgress(
+                    runId,
+                    RunOverlay.FromSnapshot(persisted),
+                    status,
+                    phase,
+                    currentStep,
+                    completedUnits,
+                    totalUnits,
+                    lastRunSequence,
+                    errorJson,
+                    now,
+                    out var seededOverlay))
+            {
+                throw new InvalidOperationException(
+                    $"Run '{runId}' is already terminal and cannot accept progress updates.");
+            }
+
+            current = seededOverlay;
         }
+        else
+        {
+            current = updatedOverlay;
+        }
+
+        var generation = Interlocked.Increment(ref _runOverlayGeneration);
+        _overlay.Set(RunKey(runId), current, RunOverlayTtl, generation);
+        var updatedAt = FormatTimestamp(now);
+        if (_writeQueue is not null)
+        {
+            _ = _writeQueue.TryEnqueue(new RunProgressWriteWork(
+                runId,
+                status,
+                phase,
+                currentStep,
+                completedUnits,
+                totalUnits,
+                lastRunSequence,
+                errorJson,
+                updatedAt,
+                () => _overlay.TryRemoveGeneration(RunKey(runId), generation, current)));
+            return;
+        }
+
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
+            var updatedAt = FormatTimestamp(DateTimeOffset.UtcNow);
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE runs
+                SET status = $status,
+                    phase = $phase,
+                    current_step = $currentStep,
+                    completed_units = $completedUnits,
+                    total_units = $totalUnits,
+                    last_run_sequence = CASE
+                        WHEN $lastRunSequence IS NULL THEN last_run_sequence
+                        WHEN $lastRunSequence > last_run_sequence THEN $lastRunSequence
+                        ELSE last_run_sequence
+                    END,
+                    error_json = COALESCE($errorJson, error_json),
+                    updated_at = $updatedAt
+                WHERE run_id = $runId
+                  AND status IN ($accepted, $preparing, $running, $persisting,
+                                 $waitingForApproval, $waitingForCredentials);
+                """;
+            command.Parameters.AddWithValue("$status", status.ToString());
+            command.Parameters.AddWithValue("$phase", (object?)phase ?? DBNull.Value);
+            command.Parameters.AddWithValue("$currentStep", (object?)currentStep ?? DBNull.Value);
+            command.Parameters.AddWithValue("$completedUnits", (object?)completedUnits ?? DBNull.Value);
+            command.Parameters.AddWithValue("$totalUnits", (object?)totalUnits ?? DBNull.Value);
+            command.Parameters.AddWithValue("$lastRunSequence", (object?)lastRunSequence ?? DBNull.Value);
+            command.Parameters.AddWithValue("$errorJson", (object?)errorJson ?? DBNull.Value);
+            command.Parameters.AddWithValue("$updatedAt", updatedAt);
+            command.Parameters.AddWithValue("$runId", runId);
+            command.Parameters.AddWithValue("$accepted", RunStatus.Accepted.ToString());
+            command.Parameters.AddWithValue("$preparing", RunStatus.Preparing.ToString());
+            command.Parameters.AddWithValue("$running", RunStatus.Running.ToString());
+            command.Parameters.AddWithValue("$persisting", RunStatus.Persisting.ToString());
+            command.Parameters.AddWithValue("$waitingForApproval", RunStatus.WaitingForApproval.ToString());
+            command.Parameters.AddWithValue("$waitingForCredentials", RunStatus.WaitingForCredentials.ToString());
+            if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
+            {
+                throw new KeyNotFoundException($"Run '{runId}' was not found.");
+            }
+
+            return true;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task<long?> TryCommitTerminalRunAsync(
@@ -263,9 +348,80 @@ public sealed class SqliteSessionRepository : ISessionRepository
         await InjectFailureAsync(
             SqliteSessionRepositoryFailurePoint.BeforeTerminalTransaction,
             ct).ConfigureAwait(false);
-        using var transaction = _connection.BeginTransaction(deferred: false);
+        if (_writeQueue is not null)
+        {
+            var (_, gsn) = await _writeQueue.ExecuteSequencedAsync(
+                    (allocatedGsn, connection, transaction, token) =>
+                        TryCommitTerminalRunCoreAsync(
+                            allocatedGsn,
+                            connection,
+                            transaction,
+                            runId,
+                            terminalStatus,
+                            terminalText,
+                            errorJson,
+                            messageType,
+                            payloadJson,
+                            token),
+                    ct)
+                .ConfigureAwait(false);
+            if (gsn is not null)
+            {
+                UpdateRunOverlayTerminal(
+                    runId,
+                    terminalStatus,
+                    terminalText,
+                    null);
+            }
+
+            return gsn;
+        }
+
+        using var legacyTransaction = _connection.BeginTransaction(deferred: false);
+        var legacyGsn = await AllocateLegacyGsnAsync(legacyTransaction, ct).ConfigureAwait(false);
+        var committedGsn = await TryCommitTerminalRunCoreAsync(
+                legacyGsn,
+                _connection,
+                legacyTransaction,
+                runId,
+                terminalStatus,
+                terminalText,
+                errorJson,
+                messageType,
+                payloadJson,
+                ct)
+            .ConfigureAwait(false);
+        if (committedGsn is null)
+        {
+            legacyTransaction.Rollback();
+        }
+        else
+        {
+            legacyTransaction.Commit();
+            UpdateRunOverlayTerminal(
+                runId,
+                terminalStatus,
+                terminalText,
+                null);
+        }
+
+        return committedGsn;
+    }
+
+    private async ValueTask<long?> TryCommitTerminalRunCoreAsync(
+        long gsn,
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string runId,
+        RunStatus terminalStatus,
+        string? terminalText,
+        string? errorJson,
+        string messageType,
+        string payloadJson,
+        CancellationToken ct)
+    {
         RunStatus current;
-        await using (var statusCommand = _connection.CreateCommand())
+        await using (var statusCommand = connection.CreateCommand())
         {
             statusCommand.Transaction = transaction;
             statusCommand.CommandText = "SELECT status FROM runs WHERE run_id = $runId;";
@@ -281,13 +437,12 @@ public sealed class SqliteSessionRepository : ISessionRepository
         var currentIsTerminal = Madorin.AI.Runtime.Core.RunStateMachine.IsTerminal(current);
         if (currentIsTerminal && current != terminalStatus)
         {
-            transaction.Commit();
             return null;
         }
 
         if (currentIsTerminal)
         {
-            await using var existingEventCommand = _connection.CreateCommand();
+            await using var existingEventCommand = connection.CreateCommand();
             existingEventCommand.Transaction = transaction;
             existingEventCommand.CommandText = """
                 SELECT 1
@@ -299,7 +454,6 @@ public sealed class SqliteSessionRepository : ISessionRepository
             existingEventCommand.Parameters.AddWithValue("$messageType", messageType);
             if (await existingEventCommand.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null)
             {
-                transaction.Commit();
                 return null;
             }
         }
@@ -313,7 +467,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
         }
 
         long runSequence;
-        await using (var sequenceCommand = _connection.CreateCommand())
+        await using (var sequenceCommand = connection.CreateCommand())
         {
             sequenceCommand.Transaction = transaction;
             sequenceCommand.CommandText = """
@@ -328,7 +482,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
         }
 
         var updatedAt = FormatTimestamp(DateTimeOffset.UtcNow);
-        await using (var runCommand = _connection.CreateCommand())
+        await using (var runCommand = connection.CreateCommand())
         {
             runCommand.Transaction = transaction;
             runCommand.CommandText = """
@@ -351,36 +505,11 @@ public sealed class SqliteSessionRepository : ISessionRepository
             runCommand.Parameters.AddWithValue("$currentStatus", current.ToString());
             if (await runCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
             {
-                transaction.Rollback();
                 return null;
             }
         }
 
-        long gsn;
-        await using (var gsnUpdate = _connection.CreateCommand())
-        {
-            gsnUpdate.Transaction = transaction;
-            gsnUpdate.CommandText = """
-                UPDATE gsn_sequence
-                SET next_gsn = next_gsn + 1
-                WHERE id = 1;
-                """;
-            if (await gsnUpdate.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
-            {
-                throw new InvalidDataException("The GSN sequence seed row is missing.");
-            }
-        }
-
-        await using (var gsnSelect = _connection.CreateCommand())
-        {
-            gsnSelect.Transaction = transaction;
-            gsnSelect.CommandText = "SELECT next_gsn - 1 FROM gsn_sequence WHERE id = 1;";
-            gsn = Convert.ToInt64(
-                await gsnSelect.ExecuteScalarAsync(ct).ConfigureAwait(false),
-                CultureInfo.InvariantCulture);
-        }
-
-        await using (var outboxCommand = _connection.CreateCommand())
+        await using (var outboxCommand = connection.CreateCommand())
         {
             outboxCommand.Transaction = transaction;
             outboxCommand.CommandText = """
@@ -400,8 +529,31 @@ public sealed class SqliteSessionRepository : ISessionRepository
         await InjectFailureAsync(
             SqliteSessionRepositoryFailurePoint.BeforeTerminalCommit,
             ct).ConfigureAwait(false);
-        transaction.Commit();
         return gsn;
+    }
+
+    private async Task<long> AllocateLegacyGsnAsync(
+        SqliteTransaction transaction,
+        CancellationToken ct)
+    {
+        await using var updateCommand = _connection.CreateCommand();
+        updateCommand.Transaction = transaction;
+        updateCommand.CommandText = """
+            UPDATE gsn_sequence
+            SET next_gsn = next_gsn + 1
+            WHERE id = 1;
+            """;
+        if (await updateCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidDataException("The GSN sequence seed row is missing.");
+        }
+
+        await using var selectCommand = _connection.CreateCommand();
+        selectCommand.Transaction = transaction;
+        selectCommand.CommandText = "SELECT next_gsn - 1 FROM gsn_sequence WHERE id = 1;";
+        return Convert.ToInt64(
+            await selectCommand.ExecuteScalarAsync(ct).ConfigureAwait(false),
+            CultureInfo.InvariantCulture);
     }
 
     private ValueTask InjectFailureAsync(
@@ -410,6 +562,21 @@ public sealed class SqliteSessionRepository : ISessionRepository
         _options.FailureInjector is { } injector
             ? injector(point, ct)
             : ValueTask.CompletedTask;
+
+    private async Task<T> ExecuteWriteAsync<T>(
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask<T>> operation,
+        CancellationToken ct)
+    {
+        if (_writeQueue is not null)
+        {
+            return await _writeQueue.ExecuteAsync(operation, ct).ConfigureAwait(false);
+        }
+
+        using var transaction = _connection.BeginTransaction(deferred: false);
+        var result = await operation(_connection, transaction, ct).ConfigureAwait(false);
+        transaction.Commit();
+        return result;
+    }
 
     public async Task TransitionRunStatusAsync(
         string runId,
@@ -424,22 +591,30 @@ public sealed class SqliteSessionRepository : ISessionRepository
                 $"Run status cannot transition from {expectedStatus} to {targetStatus}.");
         }
 
-        await using var command = _connection.CreateCommand();
-        command.CommandText = """
-            UPDATE runs
-            SET status = $to,
-                updated_at = $updatedAt
-            WHERE run_id = $runId AND status = $from;
-            """;
-        command.Parameters.AddWithValue("$to", targetStatus.ToString());
-        command.Parameters.AddWithValue("$updatedAt", FormatTimestamp(DateTimeOffset.UtcNow));
-        command.Parameters.AddWithValue("$runId", runId);
-        command.Parameters.AddWithValue("$from", expectedStatus.ToString());
-        if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            throw new InvalidOperationException(
-                $"Run '{runId}' is missing or is no longer in the {expectedStatus} state.");
-        }
+            var updatedAt = FormatTimestamp(DateTimeOffset.UtcNow);
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE runs
+                SET status = $to,
+                    updated_at = $updatedAt
+                WHERE run_id = $runId AND status = $from;
+                """;
+            command.Parameters.AddWithValue("$to", targetStatus.ToString());
+            command.Parameters.AddWithValue("$updatedAt", updatedAt);
+            command.Parameters.AddWithValue("$runId", runId);
+            command.Parameters.AddWithValue("$from", expectedStatus.ToString());
+            if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
+            {
+                throw new InvalidOperationException(
+                    $"Run '{runId}' is missing or is no longer in the {expectedStatus} state.");
+            }
+
+            UpdateRunOverlayStatus(runId, targetStatus, updatedAt);
+            return true;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task TransitionRunToTerminalAsync(
@@ -457,24 +632,32 @@ public sealed class SqliteSessionRepository : ISessionRepository
                 $"Run status cannot transition from {expectedStatus} to terminal state {terminalStatus}.");
         }
 
-        await using var command = _connection.CreateCommand();
-        command.CommandText = """
-            UPDATE runs
-            SET status = $to,
-                terminal_text = $terminalText,
-                updated_at = $updatedAt
-            WHERE run_id = $runId AND status = $from;
-            """;
-        command.Parameters.AddWithValue("$to", terminalStatus.ToString());
-        command.Parameters.AddWithValue("$terminalText", (object?)terminalText ?? DBNull.Value);
-        command.Parameters.AddWithValue("$updatedAt", FormatTimestamp(DateTimeOffset.UtcNow));
-        command.Parameters.AddWithValue("$runId", runId);
-        command.Parameters.AddWithValue("$from", expectedStatus.ToString());
-        if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            throw new InvalidOperationException(
-                $"Run '{runId}' is missing or is no longer in the {expectedStatus} state.");
-        }
+            var updatedAt = FormatTimestamp(DateTimeOffset.UtcNow);
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE runs
+                SET status = $to,
+                    terminal_text = $terminalText,
+                    updated_at = $updatedAt
+                WHERE run_id = $runId AND status = $from;
+                """;
+            command.Parameters.AddWithValue("$to", terminalStatus.ToString());
+            command.Parameters.AddWithValue("$terminalText", (object?)terminalText ?? DBNull.Value);
+            command.Parameters.AddWithValue("$updatedAt", updatedAt);
+            command.Parameters.AddWithValue("$runId", runId);
+            command.Parameters.AddWithValue("$from", expectedStatus.ToString());
+            if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
+            {
+                throw new InvalidOperationException(
+                    $"Run '{runId}' is missing or is no longer in the {expectedStatus} state.");
+            }
+
+            UpdateRunOverlayTerminal(runId, terminalStatus, terminalText, updatedAt);
+            return true;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task<RunSnapshot?> GetRunSnapshotAsync(
@@ -482,6 +665,11 @@ public sealed class SqliteSessionRepository : ISessionRepository
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        if (_overlay.TryGet(RunKey(runId), out RunOverlay overlayRun))
+        {
+            return overlayRun.ToSnapshot();
+        }
+
         await using var command = _connection.CreateCommand();
         command.CommandText = """
             SELECT runs.run_id, runs.session_id, runs.status, runs.terminal_text,
@@ -499,7 +687,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
             return null;
         }
 
-        return new RunSnapshot(
+        var snapshot = new RunSnapshot(
             reader.GetString(0),
             reader.GetString(1),
             Enum.Parse<RunStatus>(reader.GetString(2), ignoreCase: false),
@@ -515,6 +703,8 @@ public sealed class SqliteSessionRepository : ISessionRepository
             LastRunSequence = reader.GetInt64(11),
             ErrorJson = reader.IsDBNull(12) ? null : reader.GetString(12)
         };
+        _overlay.Set(RunKey(runId), RunOverlay.FromSnapshot(snapshot), RunOverlayTtl);
+        return snapshot;
     }
 
     public async Task<IReadOnlyList<RunSnapshot>> ListRunSnapshotsAsync(
@@ -527,6 +717,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
             ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         }
 
+        var overlayRuns = _overlay.SnapshotPrefix<RunOverlay>("run:");
         await using var command = _connection.CreateCommand();
         command.CommandText = """
             SELECT runs.run_id, runs.session_id, runs.status, runs.terminal_text,
@@ -567,14 +758,48 @@ public sealed class SqliteSessionRepository : ISessionRepository
             });
         }
 
-        return snapshots;
+        foreach (var run in overlayRuns)
+        {
+            if (sessionId is not null
+                && !string.Equals(run.SessionId, sessionId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (nonTerminalOnly
+                && run.Status is RunStatus.Completed
+                    or RunStatus.Failed
+                    or RunStatus.Cancelled
+                    or RunStatus.Interrupted)
+            {
+                continue;
+            }
+
+            var index = snapshots.FindIndex(snapshot =>
+                string.Equals(snapshot.RunId, run.RunId, StringComparison.Ordinal));
+            var merged = run.ToSnapshot();
+            if (index >= 0)
+            {
+                snapshots[index] = merged;
+            }
+            else
+            {
+                snapshots.Add(merged);
+            }
+        }
+
+        return snapshots
+            .OrderBy(snapshot => snapshot.UpdatedAt)
+            .ThenBy(snapshot => snapshot.RunId, StringComparer.Ordinal)
+            .ToArray();
     }
 
     public async Task MarkInterruptedAsync(CancellationToken ct = default)
     {
         var updatedAt = FormatTimestamp(DateTimeOffset.UtcNow);
-        using var transaction = _connection.BeginTransaction(deferred: false);
-        await using var runCommand = _connection.CreateCommand();
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
+        await using var runCommand = connection.CreateCommand();
         runCommand.Transaction = transaction;
         runCommand.CommandText = """
             UPDATE runs
@@ -592,9 +817,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         runCommand.Parameters.AddWithValue(
             "$waitingForApproval",
             RunStatus.WaitingForApproval.ToString());
-        await runCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await runCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        await using var workSessionCommand = _connection.CreateCommand();
+        await using var workSessionCommand = connection.CreateCommand();
         workSessionCommand.Transaction = transaction;
         workSessionCommand.CommandText = """
             UPDATE work_sessions
@@ -606,9 +831,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         workSessionCommand.Parameters.AddWithValue("$updatedAt", updatedAt);
         workSessionCommand.Parameters.AddWithValue("$planning", "planning");
         workSessionCommand.Parameters.AddWithValue("$executing", "executing");
-        await workSessionCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await workSessionCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        await using var stepCommand = _connection.CreateCommand();
+        await using var stepCommand = connection.CreateCommand();
         stepCommand.Transaction = transaction;
         stepCommand.CommandText = """
             UPDATE work_steps
@@ -619,9 +844,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         stepCommand.Parameters.AddWithValue("$interrupted", InterruptedWorkStepStatus);
         stepCommand.Parameters.AddWithValue("$updatedAt", updatedAt);
         stepCommand.Parameters.AddWithValue("$running", RunningWorkStepStatus);
-        await stepCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await stepCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        await using var attemptCommand = _connection.CreateCommand();
+        await using var attemptCommand = connection.CreateCommand();
         attemptCommand.Transaction = transaction;
         attemptCommand.CommandText = """
             UPDATE work_step_attempts
@@ -632,9 +857,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         attemptCommand.Parameters.AddWithValue("$interrupted", InterruptedWorkStepStatus);
         attemptCommand.Parameters.AddWithValue("$updatedAt", updatedAt);
         attemptCommand.Parameters.AddWithValue("$running", RunningWorkStepStatus);
-        await attemptCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await attemptCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        await using var backgroundCommand = _connection.CreateCommand();
+        await using var backgroundCommand = connection.CreateCommand();
         backgroundCommand.Transaction = transaction;
         backgroundCommand.CommandText = """
             UPDATE work_background_jobs
@@ -645,8 +870,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         backgroundCommand.Parameters.AddWithValue("$interrupted", InterruptedWorkStepStatus);
         backgroundCommand.Parameters.AddWithValue("$updatedAt", updatedAt);
         backgroundCommand.Parameters.AddWithValue("$running", RunningWorkStepStatus);
-        await backgroundCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        transaction.Commit();
+        await backgroundCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        return true;
+        }, ct).ConfigureAwait(false);
     }
 
     /// <summary>Creates or reuses the Running state for a work step (step-level idempotency only).</summary>
@@ -708,10 +934,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
         }
 
         var createdAt = FormatTimestamp(DateTimeOffset.UtcNow);
-        using var transaction = _connection.BeginTransaction(deferred: false);
-
+        return await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
         // Promote an existing Pending step created by plan materialization.
-        await using var promoteCommand = _connection.CreateCommand();
+        await using var promoteCommand = connection.CreateCommand();
         promoteCommand.Transaction = transaction;
         promoteCommand.CommandText = """
             UPDATE work_steps
@@ -740,9 +966,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
         promoteCommand.Parameters.AddWithValue("$stepId", stepId);
         promoteCommand.Parameters.AddWithValue("$planVersion", planVersion);
         promoteCommand.Parameters.AddWithValue("$pending", PendingWorkStepStatus);
-        if (await promoteCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1)
+        if (await promoteCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1)
         {
             await InsertStepAttemptAsync(
+                connection,
                 sessionId,
                 stepId,
                 planVersion,
@@ -750,20 +977,20 @@ public sealed class SqliteSessionRepository : ISessionRepository
                 RunningWorkStepStatus,
                 createdAt,
                 transaction,
-                ct)
+                token)
                 .ConfigureAwait(false);
             await InsertInvocationSnapshotForStepAsync(
+                connection,
                 runId,
                 sessionId,
                 invocationSnapshot,
                 invocationSnapshotJson,
                 transaction,
-                ct).ConfigureAwait(false);
-            transaction.Commit();
+                token).ConfigureAwait(false);
             return true;
         }
 
-        await using var stepCommand = _connection.CreateCommand();
+        await using var stepCommand = connection.CreateCommand();
         stepCommand.Transaction = transaction;
         stepCommand.CommandText = """
             INSERT OR IGNORE INTO work_steps(
@@ -803,22 +1030,23 @@ public sealed class SqliteSessionRepository : ISessionRepository
         stepCommand.Parameters.AddWithValue("$createdAt", createdAt);
         stepCommand.Parameters.AddWithValue("$invocationId", invocationId);
         stepCommand.Parameters.AddWithValue("$checkpointJson", (object?)checkpointJson ?? DBNull.Value);
-        var inserted = await stepCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
+        var inserted = await stepCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1;
 
         if (!inserted)
         {
             await ValidateExistingWorkStepAsync(
+                connection,
                 stepId,
                 planVersion,
                 targetAgentId,
                 stepInputHash,
                 transaction,
-                ct).ConfigureAwait(false);
-            transaction.Commit();
+                token).ConfigureAwait(false);
             return false;
         }
 
         await InsertStepAttemptAsync(
+            connection,
             sessionId,
             stepId,
             planVersion,
@@ -826,19 +1054,21 @@ public sealed class SqliteSessionRepository : ISessionRepository
             RunningWorkStepStatus,
             createdAt,
             transaction,
-            ct).ConfigureAwait(false);
+            token).ConfigureAwait(false);
         await InsertInvocationSnapshotForStepAsync(
+            connection,
             runId,
             sessionId,
             invocationSnapshot,
             invocationSnapshotJson,
             transaction,
-            ct).ConfigureAwait(false);
-        transaction.Commit();
+            token).ConfigureAwait(false);
         return true;
+        }, ct).ConfigureAwait(false);
     }
 
-    private async Task InsertInvocationSnapshotForStepAsync(
+    private static async Task InsertInvocationSnapshotForStepAsync(
+        SqliteConnection connection,
         string runId,
         string sessionId,
         InvocationSnapshot? snapshot,
@@ -851,7 +1081,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
             return;
         }
 
-        await using var command = _connection.CreateCommand();
+        await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO invocation_snapshots(
@@ -869,7 +1099,8 @@ public sealed class SqliteSessionRepository : ISessionRepository
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task InsertStepAttemptAsync(
+    private static async Task InsertStepAttemptAsync(
+        SqliteConnection connection,
         string sessionId,
         string stepId,
         string planVersion,
@@ -879,7 +1110,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
         SqliteTransaction transaction,
         CancellationToken ct)
     {
-        await using var attemptCommand = _connection.CreateCommand();
+        await using var attemptCommand = connection.CreateCommand();
         attemptCommand.Transaction = transaction;
         attemptCommand.CommandText = """
             INSERT INTO work_step_attempts(
@@ -946,8 +1177,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         ArgumentNullException.ThrowIfNull(resultJson);
 
         var completedAt = FormatTimestamp(DateTimeOffset.UtcNow);
-        using var transaction = _connection.BeginTransaction(deferred: false);
-        await using var stepCommand = _connection.CreateCommand();
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
+        await using var stepCommand = connection.CreateCommand();
         stepCommand.Transaction = transaction;
         stepCommand.CommandText = """
             UPDATE work_steps
@@ -969,13 +1201,13 @@ public sealed class SqliteSessionRepository : ISessionRepository
         stepCommand.Parameters.AddWithValue("$planVersion", planVersion);
         stepCommand.Parameters.AddWithValue("$stepInputHash", stepInputHash);
         stepCommand.Parameters.AddWithValue("$running", RunningWorkStepStatus);
-        if (await stepCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+        if (await stepCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
         {
             throw new InvalidOperationException(
                 $"Work step '{stepId}' is missing or is no longer running.");
         }
 
-        await using var attemptCommand = _connection.CreateCommand();
+        await using var attemptCommand = connection.CreateCommand();
         attemptCommand.Transaction = transaction;
         attemptCommand.CommandText = """
             UPDATE work_step_attempts
@@ -991,9 +1223,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
         attemptCommand.Parameters.AddWithValue("$completedAt", completedAt);
         attemptCommand.Parameters.AddWithValue("$stepId", stepId);
         attemptCommand.Parameters.AddWithValue("$planVersion", planVersion);
-        await attemptCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await attemptCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        transaction.Commit();
+        return true;
+        }, ct).ConfigureAwait(false);
     }
 
     /// <summary>Marks a work step as failed.</summary>
@@ -1008,8 +1241,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         ArgumentException.ThrowIfNullOrWhiteSpace(errorMessage);
         var completedAt = FormatTimestamp(DateTimeOffset.UtcNow);
 
-        using var transaction = _connection.BeginTransaction(deferred: false);
-        await using var stepCommand = _connection.CreateCommand();
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
+        await using var stepCommand = connection.CreateCommand();
         stepCommand.Transaction = transaction;
         stepCommand.CommandText = """
             UPDATE work_steps
@@ -1026,9 +1260,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         stepCommand.Parameters.AddWithValue("$stepId", stepId);
         stepCommand.Parameters.AddWithValue("$planVersion", planVersion);
         stepCommand.Parameters.AddWithValue("$running", RunningWorkStepStatus);
-        await stepCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await stepCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
 
-        await using var attemptCommand = _connection.CreateCommand();
+        await using var attemptCommand = connection.CreateCommand();
         attemptCommand.Transaction = transaction;
         attemptCommand.CommandText = """
             UPDATE work_step_attempts
@@ -1046,8 +1280,9 @@ public sealed class SqliteSessionRepository : ISessionRepository
         attemptCommand.Parameters.AddWithValue("$completedAt", completedAt);
         attemptCommand.Parameters.AddWithValue("$stepId", stepId);
         attemptCommand.Parameters.AddWithValue("$planVersion", planVersion);
-        await attemptCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        transaction.Commit();
+        await attemptCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        return true;
+        }, ct).ConfigureAwait(false);
     }
 
     /// <summary>Loads the Session mode and its latest Run state for resume.</summary>
@@ -1188,16 +1423,20 @@ public sealed class SqliteSessionRepository : ISessionRepository
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         ArgumentException.ThrowIfNullOrWhiteSpace(title);
 
-        await using var command = _connection.CreateCommand();
-        command.CommandText = """
-            UPDATE sessions
-            SET title = $title
-            WHERE session_id = $sessionId
-              AND (title IS NULL OR title = '');
-            """;
-        command.Parameters.AddWithValue("$title", title);
-        command.Parameters.AddWithValue("$sessionId", sessionId);
-        return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
+        return await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE sessions
+                SET title = $title
+                WHERE session_id = $sessionId
+                  AND (title IS NULL OR title = '');
+                """;
+            command.Parameters.AddWithValue("$title", title);
+            command.Parameters.AddWithValue("$sessionId", sessionId);
+            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task<bool> TrySetSessionStatusAsync(
@@ -1211,45 +1450,43 @@ public sealed class SqliteSessionRepository : ISessionRepository
             throw new ArgumentOutOfRangeException(nameof(status));
         }
 
-        using var transaction = _connection.BeginTransaction(deferred: false);
-        string? currentStatus;
-        await using (var readCommand = _connection.CreateCommand())
+        return await ExecuteWriteAsync(async (connection, transaction, token) =>
         {
-            readCommand.Transaction = transaction;
-            readCommand.CommandText = "SELECT status FROM sessions WHERE session_id = $sessionId;";
-            readCommand.Parameters.AddWithValue("$sessionId", sessionId);
-            currentStatus = await readCommand.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
-        }
+            string? currentStatus;
+            await using (var readCommand = connection.CreateCommand())
+            {
+                readCommand.Transaction = transaction;
+                readCommand.CommandText = "SELECT status FROM sessions WHERE session_id = $sessionId;";
+                readCommand.Parameters.AddWithValue("$sessionId", sessionId);
+                currentStatus = await readCommand.ExecuteScalarAsync(token).ConfigureAwait(false) as string;
+            }
 
-        if (currentStatus is null)
-        {
-            transaction.Commit();
-            return false;
-        }
+            if (currentStatus is null)
+            {
+                return false;
+            }
 
-        var current = Enum.Parse<SessionStatus>(currentStatus, ignoreCase: false);
-        if (current == status)
-        {
-            transaction.Commit();
-            return true;
-        }
+            var current = Enum.Parse<SessionStatus>(currentStatus, ignoreCase: false);
+            if (current == status)
+            {
+                return true;
+            }
 
-        await using var updateCommand = _connection.CreateCommand();
-        updateCommand.Transaction = transaction;
-        updateCommand.CommandText = """
-            UPDATE sessions
-            SET status = $status,
-                updated_at = $updatedAt
-            WHERE session_id = $sessionId
-              AND status = $currentStatus;
-            """;
-        updateCommand.Parameters.AddWithValue("$status", status.ToString());
-        updateCommand.Parameters.AddWithValue("$updatedAt", FormatTimestamp(DateTimeOffset.UtcNow));
-        updateCommand.Parameters.AddWithValue("$sessionId", sessionId);
-        updateCommand.Parameters.AddWithValue("$currentStatus", currentStatus);
-        var updated = await updateCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
-        transaction.Commit();
-        return updated;
+            await using var updateCommand = connection.CreateCommand();
+            updateCommand.Transaction = transaction;
+            updateCommand.CommandText = """
+                UPDATE sessions
+                SET status = $status,
+                    updated_at = $updatedAt
+                WHERE session_id = $sessionId
+                  AND status = $currentStatus;
+                """;
+            updateCommand.Parameters.AddWithValue("$status", status.ToString());
+            updateCommand.Parameters.AddWithValue("$updatedAt", FormatTimestamp(DateTimeOffset.UtcNow));
+            updateCommand.Parameters.AddWithValue("$sessionId", sessionId);
+            updateCommand.Parameters.AddWithValue("$currentStatus", currentStatus);
+            return await updateCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false) == 1;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task<bool> TryDeleteSessionAsync(
@@ -1258,21 +1495,21 @@ public sealed class SqliteSessionRepository : ISessionRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
 
-        using var transaction = _connection.BeginTransaction(deferred: false);
-        await using (var existsCommand = _connection.CreateCommand())
+        var deleted = await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
+        await using (var existsCommand = connection.CreateCommand())
         {
             existsCommand.Transaction = transaction;
             existsCommand.CommandText =
                 "SELECT 1 FROM sessions WHERE session_id = $sessionId;";
             existsCommand.Parameters.AddWithValue("$sessionId", sessionId);
-            if (await existsCommand.ExecuteScalarAsync(ct).ConfigureAwait(false) is null)
+            if (await existsCommand.ExecuteScalarAsync(token).ConfigureAwait(false) is null)
             {
-                transaction.Commit();
                 return false;
             }
         }
 
-        await using var deleteCommand = _connection.CreateCommand();
+        await using var deleteCommand = connection.CreateCommand();
         deleteCommand.Transaction = transaction;
         deleteCommand.CommandText = """
             DELETE FROM work_step_dependencies
@@ -1327,9 +1564,22 @@ public sealed class SqliteSessionRepository : ISessionRepository
             DELETE FROM sessions WHERE session_id = $sessionId;
             """;
         deleteCommand.Parameters.AddWithValue("$sessionId", sessionId);
-        await deleteCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        transaction.Commit();
+        await deleteCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         return true;
+        }, ct).ConfigureAwait(false);
+        if (deleted)
+        {
+            foreach (var key in _overlay.KeysStartingWith("run:"))
+            {
+                if (_overlay.TryGet(key, out RunOverlay overlay)
+                    && string.Equals(overlay.SessionId, sessionId, StringComparison.Ordinal))
+                {
+                    _overlay.Remove(key);
+                }
+            }
+        }
+
+        return deleted;
     }
 
     public async Task<SessionBlobReferences> GetToolResultBlobReferencesAsync(
@@ -1508,9 +1758,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
         }
 
         var updatedAt = FormatTimestamp(DateTimeOffset.UtcNow);
-        using var transaction = _connection.BeginTransaction(deferred: false);
+        return await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
         int changed;
-        await using (var selectionCommand = _connection.CreateCommand())
+        await using (var selectionCommand = connection.CreateCommand())
         {
             selectionCommand.Transaction = transaction;
             selectionCommand.CommandText = expectedSelectionVersion is null
@@ -1538,12 +1789,12 @@ public sealed class SqliteSessionRepository : ISessionRepository
                     expectedVersion);
             }
 
-            changed = await selectionCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            changed = await selectionCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }
 
         if (changed == 0)
         {
-            await using var currentCommand = _connection.CreateCommand();
+            await using var currentCommand = connection.CreateCommand();
             currentCommand.Transaction = transaction;
             currentCommand.CommandText = """
                 SELECT selection_version, selection_json
@@ -1552,24 +1803,23 @@ public sealed class SqliteSessionRepository : ISessionRepository
                 """;
             currentCommand.Parameters.AddWithValue("$sessionId", sessionId);
             await using var reader = await currentCommand.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            var isIdempotentRetry = await reader.ReadAsync(ct).ConfigureAwait(false)
+            var isIdempotentRetry = await reader.ReadAsync(token).ConfigureAwait(false)
                 && reader.GetInt32(0) == selectionVersion
                 && string.Equals(reader.GetString(1), selectionJson, StringComparison.Ordinal);
-            transaction.Commit();
             return isIdempotentRetry;
         }
 
-        await using (var deleteCommand = _connection.CreateCommand())
+        await using (var deleteCommand = connection.CreateCommand())
         {
             deleteCommand.Transaction = transaction;
             deleteCommand.CommandText = "DELETE FROM agent_snapshots WHERE session_id = $sessionId;";
             deleteCommand.Parameters.AddWithValue("$sessionId", sessionId);
-            await deleteCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await deleteCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }
 
         foreach (var snapshot in agentSnapshots)
         {
-            await using var agentCommand = _connection.CreateCommand();
+            await using var agentCommand = connection.CreateCommand();
             agentCommand.Transaction = transaction;
             agentCommand.CommandText = """
                 INSERT INTO agent_snapshots(
@@ -1597,10 +1847,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
                 "$providerId",
                 (object?)snapshot.ProviderId ?? DBNull.Value);
             agentCommand.Parameters.AddWithValue("$modelId", (object?)snapshot.ModelId ?? DBNull.Value);
-            await agentCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await agentCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }
 
-        await using (var sessionCommand = _connection.CreateCommand())
+        await using (var sessionCommand = connection.CreateCommand())
         {
             sessionCommand.Transaction = transaction;
             sessionCommand.CommandText = """
@@ -1610,14 +1860,14 @@ public sealed class SqliteSessionRepository : ISessionRepository
                 """;
             sessionCommand.Parameters.AddWithValue("$updatedAt", updatedAt);
             sessionCommand.Parameters.AddWithValue("$sessionId", sessionId);
-            if (await sessionCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+            if (await sessionCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
             {
                 throw new KeyNotFoundException($"Session '{sessionId}' was not found.");
             }
         }
 
-        transaction.Commit();
         return true;
+        }, ct).ConfigureAwait(false);
     }
 
 
@@ -1636,9 +1886,10 @@ public sealed class SqliteSessionRepository : ISessionRepository
 
         var startedAt = snapshot.StartedAt.ToUniversalTime()
             .ToString("O", CultureInfo.InvariantCulture);
-        using var transaction = _connection.BeginTransaction(deferred: false);
+        await ExecuteWriteAsync(async (connection, transaction, token) =>
+        {
         int inserted;
-        await using (var insert = _connection.CreateCommand())
+        await using (var insert = connection.CreateCommand())
         {
             insert.Transaction = transaction;
             insert.CommandText = """
@@ -1660,12 +1911,12 @@ public sealed class SqliteSessionRepository : ISessionRepository
             insert.Parameters.AddWithValue("$sessionId", sessionId);
             insert.Parameters.AddWithValue("$snapshotJson", snapshotJson);
             insert.Parameters.AddWithValue("$startedAt", startedAt);
-            inserted = await insert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            inserted = await insert.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }
 
         if (inserted == 0)
         {
-            await using var existing = _connection.CreateCommand();
+            await using var existing = connection.CreateCommand();
             existing.Transaction = transaction;
             existing.CommandText = """
                 SELECT run_id, session_id, snapshot_json, started_at
@@ -1674,7 +1925,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
                 """;
             existing.Parameters.AddWithValue("$invocationId", snapshot.InvocationId);
             await using var reader = await existing.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            if (!await reader.ReadAsync(ct).ConfigureAwait(false)
+            if (!await reader.ReadAsync(token).ConfigureAwait(false)
                 || !string.Equals(reader.GetString(0), runId, StringComparison.Ordinal)
                 || !string.Equals(reader.GetString(1), sessionId, StringComparison.Ordinal)
                 || !string.Equals(reader.GetString(2), snapshotJson, StringComparison.Ordinal)
@@ -1685,7 +1936,8 @@ public sealed class SqliteSessionRepository : ISessionRepository
             }
         }
 
-        transaction.Commit();
+        return true;
+        }, ct).ConfigureAwait(false);
     }
 
     public async Task<string?> GetInvocationSnapshotJsonAsync(
@@ -1766,13 +2018,14 @@ public sealed class SqliteSessionRepository : ISessionRepository
         return entries;
     }
 
-    private async Task<(string SessionId, string? RequestHash)?> GetSessionIdempotencyAsync(
+    private static async Task<(string SessionId, string? RequestHash)?> GetSessionIdempotencyAsync(
+        SqliteConnection connection,
         string key,
         DateTimeOffset now,
         SqliteTransaction transaction,
         CancellationToken ct)
     {
-        await using var select = _connection.CreateCommand();
+        await using var select = connection.CreateCommand();
         select.Transaction = transaction;
         select.CommandText = """
             SELECT session_id, expires_at, request_hash
@@ -1797,12 +2050,13 @@ public sealed class SqliteSessionRepository : ISessionRepository
             return (sessionId!, requestHash);
         }
 
-        await DeleteIdempotencyAsync("session_idempotency", key, transaction, ct)
+        await DeleteIdempotencyAsync(connection, "session_idempotency", key, transaction, ct)
             .ConfigureAwait(false);
         return null;
     }
 
-    private async Task ValidateExistingWorkStepAsync(
+    private static async Task ValidateExistingWorkStepAsync(
+        SqliteConnection connection,
         string stepId,
         string planVersion,
         string targetAgentId,
@@ -1810,7 +2064,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
         SqliteTransaction transaction,
         CancellationToken ct)
     {
-        await using var command = _connection.CreateCommand();
+        await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
             SELECT target_agent_id, step_input_hash
@@ -1835,13 +2089,14 @@ public sealed class SqliteSessionRepository : ISessionRepository
         }
     }
 
-    private async Task<(string RunId, string SessionId, string? RequestHash)?> GetRunIdempotencyAsync(
+    private static async Task<(string RunId, string SessionId, string? RequestHash)?> GetRunIdempotencyAsync(
+        SqliteConnection connection,
         string key,
         DateTimeOffset now,
         SqliteTransaction transaction,
         CancellationToken ct)
     {
-        await using var select = _connection.CreateCommand();
+        await using var select = connection.CreateCommand();
         select.Transaction = transaction;
         select.CommandText = """
             SELECT run_id, session_id, expires_at, request_hash
@@ -1868,7 +2123,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
             return (runId!, sessionId!, requestHash);
         }
 
-        await DeleteIdempotencyAsync("run_idempotency", key, transaction, ct)
+        await DeleteIdempotencyAsync(connection, "run_idempotency", key, transaction, ct)
             .ConfigureAwait(false);
         return null;
     }
@@ -1887,13 +2142,14 @@ public sealed class SqliteSessionRepository : ISessionRepository
         }
     }
 
-    private async Task DeleteIdempotencyAsync(
+    private static async Task DeleteIdempotencyAsync(
+        SqliteConnection connection,
         string table,
         string key,
         SqliteTransaction transaction,
         CancellationToken ct)
     {
-        await using var command = _connection.CreateCommand();
+        await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = table switch
         {
@@ -1905,24 +2161,26 @@ public sealed class SqliteSessionRepository : ISessionRepository
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task<bool> SessionExistsAsync(
+    private static async Task<bool> SessionExistsAsync(
+        SqliteConnection connection,
         string sessionId,
         SqliteTransaction transaction,
         CancellationToken ct)
     {
-        await using var command = _connection.CreateCommand();
+        await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = "SELECT 1 FROM sessions WHERE session_id = $sessionId LIMIT 1;";
         command.Parameters.AddWithValue("$sessionId", sessionId);
         return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
     }
 
-    private async Task<long> GetNextRunSequenceAsync(
+    private static async Task<long> GetNextRunSequenceAsync(
+        SqliteConnection connection,
         string sessionId,
         SqliteTransaction transaction,
         CancellationToken ct)
     {
-        await using var command = _connection.CreateCommand();
+        await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
             SELECT COALESCE(MAX(run_sequence), -1) + 1
@@ -2008,6 +2266,87 @@ public sealed class SqliteSessionRepository : ISessionRepository
         }
     }
 
+    private static bool TryApplyProgress(
+        string runId,
+        RunOverlay current,
+        RunStatus status,
+        string? phase,
+        string? currentStep,
+        long? completedUnits,
+        long? totalUnits,
+        long? lastRunSequence,
+        string? errorJson,
+        DateTimeOffset updatedAt,
+        out RunOverlay updated)
+    {
+        if (current.Status is RunStatus.Completed
+                or RunStatus.Failed
+                or RunStatus.Cancelled
+                or RunStatus.Interrupted
+            && status != current.Status)
+        {
+            updated = current;
+            return false;
+        }
+
+        var nextSequence = lastRunSequence is { } sequence
+            ? Math.Max(current.LastRunSequence, sequence)
+            : current.LastRunSequence;
+        updated = current with
+        {
+            Status = status,
+            Phase = phase,
+            CurrentStep = currentStep,
+            CompletedUnits = completedUnits,
+            TotalUnits = totalUnits,
+            LastRunSequence = nextSequence,
+            ErrorJson = errorJson ?? current.ErrorJson,
+            UpdatedAt = updatedAt
+        };
+        return true;
+    }
+
+    private void UpdateRunOverlayStatus(
+        string runId,
+        RunStatus status,
+        string updatedAt)
+    {
+        if (_overlay.TryGet(RunKey(runId), out RunOverlay overlay))
+        {
+            _overlay.Set(
+                RunKey(runId),
+                overlay with
+                {
+                    Status = status,
+                    UpdatedAt = ParseTimestamp(updatedAt)
+                },
+                RunOverlayTtl);
+        }
+    }
+
+    private void UpdateRunOverlayTerminal(
+        string runId,
+        RunStatus status,
+        string? terminalText,
+        string? updatedAt)
+    {
+        if (_overlay.TryGet(RunKey(runId), out RunOverlay overlay))
+        {
+            _overlay.Set(
+                RunKey(runId),
+                overlay with
+                {
+                    Status = status,
+                    Phase = "terminal",
+                    TerminalText = terminalText ?? overlay.TerminalText,
+                    UpdatedAt = updatedAt is null ? overlay.UpdatedAt : ParseTimestamp(updatedAt)
+                },
+                RunOverlayTtl);
+        }
+    }
+
+    private static string RunKey(string runId) => "run:" + runId;
+
     private static string FormatTimestamp(DateTimeOffset value) =>
         value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
 
@@ -2027,5 +2366,120 @@ public sealed class SqliteSessionRepository : ISessionRepository
             value,
             CultureInfo.InvariantCulture,
             DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
+    }
+
+    private sealed class RunProgressWriteWork(
+        string runId,
+        RunStatus status,
+        string? phase,
+        string? currentStep,
+        long? completedUnits,
+        long? totalUnits,
+        long? lastRunSequence,
+        string? errorJson,
+        string updatedAt,
+        Action? committed) : SqliteWriteWork
+    {
+        internal override void Committed() => committed?.Invoke();
+
+        public override async ValueTask ExecuteAsync(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            CancellationToken ct = default)
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE runs
+                SET status = $status,
+                    phase = $phase,
+                    current_step = $currentStep,
+                    completed_units = $completedUnits,
+                    total_units = $totalUnits,
+                    last_run_sequence = CASE
+                        WHEN $lastRunSequence IS NULL THEN last_run_sequence
+                        WHEN $lastRunSequence > last_run_sequence THEN $lastRunSequence
+                        ELSE last_run_sequence
+                    END,
+                    error_json = COALESCE($errorJson, error_json),
+                    updated_at = $updatedAt
+                WHERE run_id = $runId;
+                """;
+            command.Parameters.AddWithValue("$status", status.ToString());
+            command.Parameters.AddWithValue("$phase", (object?)phase ?? DBNull.Value);
+            command.Parameters.AddWithValue("$currentStep", (object?)currentStep ?? DBNull.Value);
+            command.Parameters.AddWithValue("$completedUnits", (object?)completedUnits ?? DBNull.Value);
+            command.Parameters.AddWithValue("$totalUnits", (object?)totalUnits ?? DBNull.Value);
+            command.Parameters.AddWithValue("$lastRunSequence", (object?)lastRunSequence ?? DBNull.Value);
+            command.Parameters.AddWithValue("$errorJson", (object?)errorJson ?? DBNull.Value);
+            command.Parameters.AddWithValue("$updatedAt", updatedAt);
+            command.Parameters.AddWithValue("$runId", runId);
+        command.Parameters.AddWithValue("$accepted", RunStatus.Accepted.ToString());
+        command.Parameters.AddWithValue("$preparing", RunStatus.Preparing.ToString());
+        command.Parameters.AddWithValue("$running", RunStatus.Running.ToString());
+        command.Parameters.AddWithValue("$persisting", RunStatus.Persisting.ToString());
+        command.Parameters.AddWithValue("$waitingForApproval", RunStatus.WaitingForApproval.ToString());
+        command.Parameters.AddWithValue("$waitingForCredentials", RunStatus.WaitingForCredentials.ToString());
+            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private sealed record RunOverlay(
+        string RunId,
+        string SessionId,
+        RunStatus Status,
+        string? TerminalText)
+    {
+        public RuntimeMode? Mode { get; init; }
+
+        public DateTimeOffset? CreatedAt { get; init; }
+
+        public string? Phase { get; init; }
+
+        public string? CurrentStep { get; init; }
+
+        public long? CompletedUnits { get; init; }
+
+        public long? TotalUnits { get; init; }
+
+        public DateTimeOffset? UpdatedAt { get; init; }
+
+        public long LastRunSequence { get; init; }
+
+        public string? ErrorJson { get; init; }
+
+        public RunSnapshot ToSnapshot() => new(
+            RunId,
+            SessionId,
+            Status,
+            TerminalText)
+        {
+            Mode = Mode,
+            CreatedAt = CreatedAt,
+            Phase = Phase,
+            CurrentStep = CurrentStep,
+            CompletedUnits = CompletedUnits,
+            TotalUnits = TotalUnits,
+            UpdatedAt = UpdatedAt,
+            LastRunSequence = LastRunSequence,
+            ErrorJson = ErrorJson
+        };
+
+        public static RunOverlay FromSnapshot(RunSnapshot snapshot) => new(
+            snapshot.RunId,
+            snapshot.SessionId,
+            snapshot.Status,
+            snapshot.TerminalText)
+        {
+            Mode = snapshot.Mode,
+            CreatedAt = snapshot.CreatedAt,
+            Phase = snapshot.Phase,
+            CurrentStep = snapshot.CurrentStep,
+            CompletedUnits = snapshot.CompletedUnits,
+            TotalUnits = snapshot.TotalUnits,
+            UpdatedAt = snapshot.UpdatedAt,
+            LastRunSequence = snapshot.LastRunSequence ?? 0,
+            ErrorJson = snapshot.ErrorJson
+        };
     }
 }

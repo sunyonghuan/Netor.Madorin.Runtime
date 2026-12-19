@@ -61,6 +61,15 @@ public sealed record RuntimeServerOptions
 
     public TimeSpan HostLeaseTimeout { get; init; } = TimeSpan.FromSeconds(45);
 
+    /// <summary>已确认事件在 SQLite Outbox 中的最长保留时间。</summary>
+    public TimeSpan OutboxRetention { get; init; } = TimeSpan.FromDays(7);
+
+    /// <summary>终态 Run 的附属索引在 SQLite 中的最长保留时间。</summary>
+    public TimeSpan RunIndexRetention { get; init; } = TimeSpan.FromDays(30);
+
+    /// <summary>后台历史清理任务的执行间隔。</summary>
+    public TimeSpan HistoryCleanupInterval { get; init; } = TimeSpan.FromHours(6);
+
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
     public RuntimeDiagnosticLogLevel MinimumLogLevel { get; init; } =

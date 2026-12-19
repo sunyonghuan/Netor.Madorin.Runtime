@@ -539,7 +539,9 @@ public sealed class LocalRuntime : IAsyncDisposable
                 ct)
             .ConfigureAwait(false);
         await using var connection = await OpenDatabaseConnectionAsync(ct).ConfigureAwait(false);
-        var repository = new SqliteSessionRepository(connection);
+        var repository = new SqliteSessionRepository(
+            connection,
+            writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
         var updated = await repository.TrySetSessionStatusAsync(sessionId, status, ct)
             .ConfigureAwait(false);
         await AppendMaintenanceAuditAsync(
@@ -593,7 +595,9 @@ public sealed class LocalRuntime : IAsyncDisposable
     {
 
         await using var connection = await OpenDatabaseConnectionAsync(ct).ConfigureAwait(false);
-        var repository = new SqliteSessionRepository(connection);
+        var repository = new SqliteSessionRepository(
+            connection,
+            writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
         if (await repository.GetSessionSnapshotAsync(sessionId, ct).ConfigureAwait(false) is null)
         {
             return null;
@@ -758,7 +762,9 @@ public sealed class LocalRuntime : IAsyncDisposable
         }
 
         await using var connection = await OpenDatabaseConnectionAsync(ct).ConfigureAwait(false);
-        var repository = new SqliteSessionRepository(connection);
+        var repository = new SqliteSessionRepository(
+            connection,
+            writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
         var snapshot = await repository.GetSessionSnapshotAsync(sessionId, ct)
             .ConfigureAwait(false)
             ?? throw new KeyNotFoundException($"Session '{sessionId}' was not found.");
@@ -931,7 +937,9 @@ public sealed class LocalRuntime : IAsyncDisposable
         try
         {
             await using var connection = await OpenDatabaseConnectionAsync(ct).ConfigureAwait(false);
-            var repository = new SqliteSessionRepository(connection);
+            var repository = new SqliteSessionRepository(
+                connection,
+                writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
             var snapshot = await repository.GetSessionSnapshotAsync(request.SessionId, ct)
                 .ConfigureAwait(false)
                 ?? throw new KeyNotFoundException($"Session '{request.SessionId}' was not found.");
@@ -1276,7 +1284,9 @@ public sealed class LocalRuntime : IAsyncDisposable
             {
                 await using var connection = await OpenDatabaseConnectionAsync(CancellationToken.None)
                     .ConfigureAwait(false);
-                var repository = new SqliteSessionRepository(connection);
+                var repository = new SqliteSessionRepository(
+                    connection,
+                    writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
                 var gsn = await repository.TryCommitTerminalRunAsync(
                     prepared.RunId,
                     status,
@@ -1323,7 +1333,9 @@ public sealed class LocalRuntime : IAsyncDisposable
         CancellationToken ct)
     {
         await using var connection = await OpenDatabaseConnectionAsync(ct).ConfigureAwait(false);
-        var repository = new SqliteSessionRepository(connection);
+        var repository = new SqliteSessionRepository(
+            connection,
+            writeQueue: SqliteWriteChannel.GetOrCreate(connection.ConnectionString));
         var requestHash = RuntimeRunMetadata.ComputeRequestHash(request);
         var sessionId = await repository.CreateSessionAsync(
                 request.Mode,
@@ -1458,10 +1470,12 @@ public sealed class LocalRuntime : IAsyncDisposable
         }
 
         await using var outboxConnection = await OpenDatabaseConnectionAsync(ct).ConfigureAwait(false);
+        var writeQueue = SqliteWriteChannel.GetOrCreate(outboxConnection.ConnectionString);
         using var outbox = new SqliteEventOutbox(
             outboxConnection,
             Path.Combine(_dataDirectory, "replay"),
-            SqliteEventOutbox.DefaultMaxReplayBytes);
+            SqliteEventOutbox.DefaultMaxReplayBytes,
+            writeQueue: writeQueue);
         var payload = JsonSerializer.SerializeToElement(
             new RunAcceptedEvent(sessionId, runId),
             RuntimeJsonContext.Default.RunAcceptedEvent);
