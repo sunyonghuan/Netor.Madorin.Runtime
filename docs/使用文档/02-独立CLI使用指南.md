@@ -530,6 +530,12 @@ madorin db repair --yes
 # 压缩数据库
 madorin db vacuum
 
+# 清理已确认且超过 7 天的 Outbox，以及超过 30 天的终态 Run 附属索引
+madorin db prune
+
+# 按需调整保留天数；执行前建议先备份并停止当前 Runtime 实例
+madorin db prune --outbox-retention-days 1 --run-index-retention-days 7
+
 # 备份数据库
 madorin db backup --output backup-2026-09-18.db --include-messages
 
@@ -546,7 +552,7 @@ madorin db rebuild --dry-run
 madorin db rebuild --confirm
 ```
 
-`db repair` 用于修复可识别的 JSONL 尾部损坏和消息索引漂移；`db rebuild` 会根据权威消息文件重建现有状态数据库。重建前应先执行 `--dry-run` 检查计划。
+`db repair` 用于修复可识别的 JSONL 尾部损坏和消息索引漂移；`db rebuild` 会根据权威消息文件重建现有状态数据库。重建前应先执行 `--dry-run` 检查计划。`db prune` 只删除已确认且超过保留期的本地回放记录、过期幂等键和旧终态 Run 附属索引，不删除权威消息文件或活动 Run；执行后可使用 `db vacuum` 回收数据库文件空间。
 
 ### 存储管理
 

@@ -22,10 +22,14 @@ public sealed class ConversationStore
     private readonly string _messagesDirectory;
     private readonly ConversationStoreOptions _options;
     private readonly ConversationBlobStore _blobStore;
+    private readonly IConversationIndexWriteChannel? _indexWriteChannel;
     private readonly ConcurrentDictionary<string, SessionState> _sessionStates =
         new(StringComparer.Ordinal);
 
-    public ConversationStore(string dataDirectory, ConversationStoreOptions? options = null)
+    public ConversationStore(
+        string dataDirectory,
+        ConversationStoreOptions? options = null,
+        IConversationIndexWriteChannel? indexWriteChannel = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         _options = options ?? new ConversationStoreOptions();
@@ -36,6 +40,7 @@ public sealed class ConversationStore
         _databasePath = Path.Combine(fullDataDirectory, "state.db");
         Directory.CreateDirectory(_messagesDirectory);
         _blobStore = new ConversationBlobStore(fullDataDirectory);
+        _indexWriteChannel = indexWriteChannel;
     }
 
     public Task AppendMessageAsync(
@@ -61,7 +66,13 @@ public sealed class ConversationStore
             await state.Gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await EnsureInitializedAsync(sessionId, path, state, ct).ConfigureAwait(false);
+                await EnsureInitializedAsync(
+                        sessionId,
+                        path,
+                        state,
+                        ct,
+                        deferIndexWrites: true)
+                    .ConfigureAwait(false);
                 var existing = await FindMessageByIdCoreAsync(
                     sessionId,
                     path,
@@ -123,7 +134,13 @@ public sealed class ConversationStore
             await state.Gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await EnsureInitializedAsync(sessionId, path, state, ct).ConfigureAwait(false);
+                await EnsureInitializedAsync(
+                        sessionId,
+                        path,
+                        state,
+                        ct,
+                        deferIndexWrites: true)
+                    .ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 var record = new ConversationRecordV1(
                     Guid.NewGuid().ToString("N"),
@@ -619,15 +636,19 @@ public sealed class ConversationStore
         {
             await InjectFailureAsync(ConversationStoreFailurePoint.BeforeIndexWrite)
                 .ConfigureAwait(false);
-            await InsertIndexAsync(
+            var indexAccepted = await TryInsertIndexAsync(
                 sessionId,
                 record,
                 location.Offset,
                 location.Length,
                 CancellationToken.None).ConfigureAwait(false);
-            await InjectFailureAsync(ConversationStoreFailurePoint.AfterIndexWrite)
-                .ConfigureAwait(false);
-            state.NeedsIndexRepair = false;
+            if (indexAccepted)
+            {
+                await InjectFailureAsync(ConversationStoreFailurePoint.AfterIndexWrite)
+                    .ConfigureAwait(false);
+            }
+
+            state.NeedsIndexRepair = !indexAccepted;
             if (appendedStamp.Length != location.Offset + location.Length || FileStamp.Read(path) != appendedStamp
                 || (state.Stamp is { Length: > 0 } prior && location.Offset != prior.Length))
             {
@@ -694,7 +715,8 @@ public sealed class ConversationStore
         string sessionId,
         string path,
         SessionState state,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool deferIndexWrites = false)
     {
         state.CheckFile(path);
         if (state.IsInitialized && !state.NeedsIndexRepair)
@@ -713,8 +735,20 @@ public sealed class ConversationStore
         var scan = await ScanAsync(sessionId, path, ct).ConfigureAwait(false);
         state.LastSequence = scan.LastSequence;
         state.IsInitialized = true;
-        await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
-        state.NeedsIndexRepair = false;
+        if (deferIndexWrites && _indexWriteChannel is not null)
+        {
+            state.NeedsIndexRepair = !TrySynchronizeIndexes(
+                sessionId,
+                scan.Records,
+                header: null,
+                ct);
+        }
+        else
+        {
+            await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
+            state.NeedsIndexRepair = false;
+        }
+
         state.Stamp = FileStamp.Read(path);
     }
 
@@ -1207,16 +1241,33 @@ public sealed class ConversationStore
         CancellationToken ct) =>
         SynchronizeIndexesAsync(sessionId, records, header: null, ct);
 
-    private async Task SynchronizeIndexesAsync(
+    private Task SynchronizeIndexesAsync(
         string sessionId,
         IReadOnlyList<IndexedRecord> records,
         ConversationHeader? header,
         CancellationToken ct,
-        string sessionStatus = "Active")
+        string sessionStatus = "Active") =>
+        ExecuteIndexWriteAsync(
+            (connection, transaction, token) => SynchronizeIndexesCoreAsync(
+                connection,
+                transaction,
+                sessionId,
+                records,
+                header,
+                sessionStatus,
+                token),
+            ct);
+
+    private static async ValueTask SynchronizeIndexesCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string sessionId,
+        IReadOnlyList<IndexedRecord> records,
+        ConversationHeader? header,
+        string sessionStatus,
+        CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionStatus);
-        await using var connection = await OpenIndexConnectionAsync(ct).ConfigureAwait(false);
-        using var transaction = connection.BeginTransaction(deferred: false);
 
         if (header is not null)
         {
@@ -1270,29 +1321,43 @@ public sealed class ConversationStore
                 item.Length,
                 ct).ConfigureAwait(false);
         }
-
-        transaction.Commit();
     }
 
-    private async Task InsertIndexAsync(
+    private async Task<bool> TryInsertIndexAsync(
         string sessionId,
         ConversationRecordV1 record,
         long offset,
         long length,
         CancellationToken ct)
     {
-        await using var connection = await OpenIndexConnectionAsync(ct).ConfigureAwait(false);
-        await InsertIndexCoreAsync(
-            connection,
-            transaction: null,
-            sessionId,
-            record,
-            offset,
-            length,
-            ct).ConfigureAwait(false);
+        if (_indexWriteChannel is { } channel)
+        {
+            return channel.TryEnqueue(
+                (connection, transaction, token) => InsertIndexCoreAsync(
+                    connection,
+                    transaction,
+                    sessionId,
+                    record,
+                    offset,
+                    length,
+                    token));
+        }
+
+        await ExecuteIndexWriteAsync(
+                (connection, transaction, token) => InsertIndexCoreAsync(
+                    connection,
+                    transaction,
+                    sessionId,
+                    record,
+                    offset,
+                    length,
+                    token),
+                ct)
+            .ConfigureAwait(false);
+        return true;
     }
 
-    private static async Task InsertIndexCoreAsync(
+    private static async ValueTask InsertIndexCoreAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
         string sessionId,
@@ -1376,15 +1441,61 @@ public sealed class ConversationStore
         long offset,
         CancellationToken ct)
     {
+        await ExecuteIndexWriteAsync(
+                async (connection, transaction, token) =>
+                {
+                    await using var command = connection.CreateCommand();
+                    command.Transaction = transaction;
+                    command.CommandText = """
+                        DELETE FROM message_index
+                        WHERE session_id = $sessionId AND file_offset >= $fileOffset;
+                        """;
+                    command.Parameters.AddWithValue("$sessionId", sessionId);
+                    command.Parameters.AddWithValue("$fileOffset", offset);
+                    await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+                },
+                ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task ExecuteIndexWriteAsync(
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask> operation,
+        CancellationToken ct)
+    {
+        if (_indexWriteChannel is { } channel)
+        {
+            await channel.ExecuteAsync(operation, ct).ConfigureAwait(false);
+            return;
+        }
+
         await using var connection = await OpenIndexConnectionAsync(ct).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            DELETE FROM message_index
-            WHERE session_id = $sessionId AND file_offset >= $fileOffset;
-            """;
-        command.Parameters.AddWithValue("$sessionId", sessionId);
-        command.Parameters.AddWithValue("$fileOffset", offset);
-        await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        using var transaction = connection.BeginTransaction(deferred: false);
+        await operation(connection, transaction, ct).ConfigureAwait(false);
+        transaction.Commit();
+    }
+
+    private bool TrySynchronizeIndexes(
+        string sessionId,
+        IReadOnlyList<IndexedRecord> records,
+        ConversationHeader? header,
+        CancellationToken ct,
+        string sessionStatus = "Active")
+    {
+        if (_indexWriteChannel is not { } channel)
+        {
+            return false;
+        }
+
+        ct.ThrowIfCancellationRequested();
+        return channel.TryEnqueue(
+            (connection, transaction, token) => SynchronizeIndexesCoreAsync(
+                connection,
+                transaction,
+                sessionId,
+                records,
+                header,
+                sessionStatus,
+                token));
     }
 
     private async Task<IReadOnlyList<IndexLocation>> LoadIndexPageAsync(
@@ -1560,6 +1671,11 @@ public sealed class ConversationStore
         try
         {
             await connection.OpenAsync(ct).ConfigureAwait(false);
+            if (_indexWriteChannel is not null)
+            {
+                return connection;
+            }
+
             await using var command = connection.CreateCommand();
             command.CommandText = """
                 PRAGMA busy_timeout = 5000;

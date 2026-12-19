@@ -72,6 +72,14 @@ public sealed record DatabaseVacuumResult(
     public long BytesReclaimed => Math.Max(0, BytesBefore - BytesAfter);
 }
 
+/// <summary>Contains the rows removed by pruning expired SQLite history.</summary>
+public sealed record DatabaseHistoryPruneResult(
+    string DataDirectory,
+    string DatabasePath,
+    int DeletedOutboxRows,
+    int DeletedIdempotencyRows,
+    int DeletedRunIndexRows);
+
 /// <summary>Describes a read-only forward database migration plan.</summary>
 public sealed record DatabaseMigrationPlan(
     string DataDirectory,
@@ -132,6 +140,16 @@ public sealed class DatabaseVacuumException : Exception
 {
     /// <summary>Initializes a database compaction exception.</summary>
     public DatabaseVacuumException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>Reports a database history pruning failure.</summary>
+public sealed class DatabaseHistoryPruneException : Exception
+{
+    /// <summary>Initializes a database history pruning exception.</summary>
+    public DatabaseHistoryPruneException(string message, Exception innerException)
         : base(message, innerException)
     {
     }

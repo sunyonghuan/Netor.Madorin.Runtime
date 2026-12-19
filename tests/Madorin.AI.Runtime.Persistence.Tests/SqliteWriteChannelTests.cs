@@ -1,8 +1,10 @@
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Entities;
 using Madorin.AI.Runtime.Persistence.Abstractions;
+using Madorin.AI.Runtime.Persistence.Files;
 using Madorin.AI.Runtime.Persistence.Sqlite;
 using Microsoft.Data.Sqlite;
+using System.Text.Json;
 
 namespace Madorin.AI.Runtime.Persistence.Tests;
 
@@ -621,6 +623,125 @@ public sealed class SqliteWriteChannelTests
         }
     }
 
+    [TestMethod]
+    [Timeout(15_000, CooperativeCancellation = true)]
+    public async Task ConversationStore_IndexWritesUseChannelWithoutBlockingAppend()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(),
+            "madorin-write-channel-tests",
+            Guid.NewGuid().ToString("N"));
+        var dataDirectory = Path.Combine(root, "data");
+        var path = Path.Combine(dataDirectory, "state.db");
+        Directory.CreateDirectory(dataDirectory);
+        BlockingWriteWork? blocker = null;
+        try
+        {
+            var connectionString = $"Data Source={path};Pooling=False";
+            await using (var connection = new SqliteConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.CancellationToken);
+                await SqliteSchema.EnsureCreatedAsync(
+                    connection,
+                    TestContext.CancellationToken);
+            }
+
+            var channel = SqliteWriteChannel.GetOrCreate(
+                connectionString,
+                batchSize: 32,
+                flushInterval: TimeSpan.FromMilliseconds(10));
+            blocker = new BlockingWriteWork();
+            Assert.IsTrue(channel.TryEnqueue(blocker));
+            await blocker.Started.WaitAsync(TestContext.CancellationToken);
+            var store = new ConversationStore(
+                dataDirectory,
+                indexWriteChannel: channel);
+
+            var record = await store.AppendMessageAsync(
+                    "queued-index-session",
+                    CreateDraft("queued index write"),
+                    TestContext.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(2), TestContext.CancellationToken);
+
+            Assert.AreEqual(1L, record.Sequence);
+            Assert.AreEqual(
+                0L,
+                Scalar(
+                    path,
+                    "SELECT COUNT(*) FROM message_index WHERE session_id = 'queued-index-session';"));
+            blocker.Release();
+            blocker = null;
+            await WaitUntilAsync(
+                () => Scalar(
+                    path,
+                    "SELECT COUNT(*) FROM message_index WHERE session_id = 'queued-index-session';") == 1L,
+                TestContext.CancellationToken);
+            Assert.AreEqual(0L, channel.FailedBatchCount);
+        }
+        finally
+        {
+            blocker?.Release();
+            SqliteConnection.ClearAllPools();
+            TryDelete(path);
+            TryDelete(path + "-wal");
+            TryDelete(path + "-shm");
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15_000, CooperativeCancellation = true)]
+    public async Task FlushAsync_WaitsForQueuedWritesAndReleasesConnection()
+    {
+        var path = Path.Combine(
+            Path.GetTempPath(),
+            "madorin-write-channel-tests",
+            Guid.NewGuid().ToString("N") + ".db");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        BlockingWriteWork? blocker = null;
+        try
+        {
+            var connectionString = $"Data Source={path};Pooling=False";
+            await using (var connection = new SqliteConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.CancellationToken);
+                await SqliteSchema.EnsureCreatedAsync(
+                    connection,
+                    TestContext.CancellationToken);
+            }
+
+            var channel = SqliteWriteChannel.GetOrCreate(
+                connectionString,
+                batchSize: 32,
+                flushInterval: TimeSpan.FromMilliseconds(10));
+            blocker = new BlockingWriteWork(insertsRow: true, gsn: 42);
+            Assert.IsTrue(channel.TryEnqueue(blocker));
+            await blocker.Started.WaitAsync(TestContext.CancellationToken);
+            var flush = channel.FlushAsync(TestContext.CancellationToken);
+            await Task.Delay(20, TestContext.CancellationToken);
+            Assert.IsFalse(flush.IsCompleted);
+
+            blocker.Release();
+            blocker = null;
+            await flush.WaitAsync(TimeSpan.FromSeconds(2), TestContext.CancellationToken);
+            Assert.AreEqual(1L, CountRows(path));
+
+            File.Delete(path);
+            Assert.IsFalse(File.Exists(path));
+        }
+        finally
+        {
+            blocker?.Release();
+            SqliteConnection.ClearAllPools();
+            TryDelete(path);
+            TryDelete(path + "-wal");
+            TryDelete(path + "-shm");
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken ct)
     {
         for (var i = 0; i < 100; i++)
@@ -657,6 +778,19 @@ public sealed class SqliteWriteChannelTests
         using var command = connection.CreateCommand();
         command.CommandText = sql;
         return command.ExecuteScalar() as string;
+    }
+
+    private static ConversationMessageDraft CreateDraft(string text)
+    {
+        var encodedText = JsonEncodedText.Encode(text).ToString();
+        using var document = JsonDocument.Parse(
+            $"[{{\"type\":\"text\",\"text\":\"{encodedText}\"}}]");
+        return new ConversationMessageDraft(
+            "invocation-channel",
+            "agent-channel",
+            "user",
+            document.RootElement.Clone(),
+            DateTimeOffset.UtcNow);
     }
 
     private static void TryDelete(string path)

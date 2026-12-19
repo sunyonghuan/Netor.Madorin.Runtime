@@ -1,7 +1,7 @@
 {
   "$schema": "https://madorin.dev/schemas/stage7-cli-command-matrix/1.0",
   "schemaVersion": 1,
-  "commandCount": 54,
+  "commandCount": 55,
   "globalOptions": [
     "--workspace",
     "--data-dir",
@@ -298,7 +298,7 @@
     {
       "path": "db",
       "usage": "madorin db [command] [options]",
-      "helpSha256": "c8a1e6d6c31283fcadb1094aa5d870b378d7d2ad01fee229a258f01732324cb0",
+      "helpSha256": "40dd545625a5b11e778698fb8a8a606b0bb3ab80bf7a59902a54be62ae56cb89",
       "options": [],
       "arguments": [],
       "example": ["db", "check"]
@@ -326,6 +326,14 @@
       "options": ["--to", "--dry-run"],
       "arguments": [],
       "example": ["db", "migrate", "--dry-run"]
+    },
+    {
+      "path": "db prune",
+      "usage": "madorin db prune [options]",
+      "helpSha256": "e405ed27d8c4a29d1dce88388364486f284e5bdbdb9a2ec6373ae2b5e3b4ce63",
+      "options": ["--outbox-retention-days", "--run-index-retention-days"],
+      "arguments": [],
+      "example": ["db", "prune"]
     },
     {
       "path": "db rebuild",

@@ -46,6 +46,11 @@ public sealed class LocalRuntime : IAsyncDisposable
     private readonly WorkspaceWriteLock _workspaceLock;
     private readonly SkillCatalogService _skillCatalog;
     private readonly IProviderWorkerSupervisor _workerSupervisor;
+    private readonly CancellationTokenSource _historyCleanupCancellation = new();
+    private readonly Task _historyCleanupTask;
+    private readonly TimeSpan _outboxRetention;
+    private readonly TimeSpan _runIndexRetention;
+    private readonly TimeSpan _historyCleanupInterval;
     private int _disposed;
 
     private LocalRuntime(
@@ -60,7 +65,9 @@ public sealed class LocalRuntime : IAsyncDisposable
     {
         _dataDirectory = options.DataDirectory;
         _databaseConnectionString = databaseConnectionString;
-        _conversationStore = new ConversationStore(options.DataDirectory);
+        _conversationStore = new ConversationStore(
+            options.DataDirectory,
+            indexWriteChannel: SqliteWriteChannel.GetOrCreate(databaseConnectionString));
         _providerResolver = options.ProviderResolver;
         _compactionService = new SessionCompactionService(
             _dataDirectory,
@@ -73,6 +80,9 @@ public sealed class LocalRuntime : IAsyncDisposable
         _workspaceLock = workspaceLock;
         _skillCatalog = skillCatalog;
         _workerSupervisor = workerSupervisor;
+        _outboxRetention = options.OutboxRetention;
+        _runIndexRetention = options.RunIndexRetention;
+        _historyCleanupInterval = options.HistoryCleanupInterval;
         _blobStore = new BlobStagingStore(
             options.DataDirectory,
             options.RuntimeLimits,
@@ -87,6 +97,7 @@ public sealed class LocalRuntime : IAsyncDisposable
             options.RuntimeLimits,
             _blobStore,
             options.WorkspaceInstructionsState);
+        _historyCleanupTask = CleanupSqliteHistoryAsync(_historyCleanupCancellation.Token);
         RuntimeInstanceId = options.RuntimeInstanceId;
         WorkspaceRoot = options.WorkspaceRoot;
     }
@@ -153,6 +164,15 @@ public sealed class LocalRuntime : IAsyncDisposable
         if (options.WorkspaceLockTimeout < TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(options));
+        }
+
+        if (options.OutboxRetention <= TimeSpan.Zero
+            || options.RunIndexRetention <= TimeSpan.Zero
+            || options.HistoryCleanupInterval <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                "History retention and cleanup interval must be positive.");
         }
 
         var normalized = options with
@@ -474,7 +494,7 @@ public sealed class LocalRuntime : IAsyncDisposable
     {
         ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-        var store = new ConversationStore(_dataDirectory);
+        var store = _conversationStore;
         return await store.ReadAllAsync(
                 sessionId,
                 new ConversationReadOptions(ConversationBlobReadMode.Stream),
@@ -494,7 +514,7 @@ public sealed class LocalRuntime : IAsyncDisposable
             return null;
         }
 
-        var store = new ConversationStore(_dataDirectory);
+        var store = _conversationStore;
         var source = await store.ReadCompactionSourceAsync(sessionId, ct).ConfigureAwait(false);
         var cache = await store.ReadCompactCacheAsync(sessionId, ct).ConfigureAwait(false);
         var metadata = await _compactionService.GetStatusAsync(sessionId, ct: ct).ConfigureAwait(false);
@@ -608,7 +628,7 @@ public sealed class LocalRuntime : IAsyncDisposable
                 .ConfigureAwait(false)
             : new SessionBlobReferences([], []);
 
-        var store = new ConversationStore(_dataDirectory);
+        var store = _conversationStore;
         ConversationDeleteRecoveryPoint? recoveryPoint = null;
         var databaseCommitted = false;
         try
@@ -847,6 +867,16 @@ public sealed class LocalRuntime : IAsyncDisposable
                 alwaysWrite: true)
             .ConfigureAwait(false);
 
+        _historyCleanupCancellation.Cancel();
+        try
+        {
+            await _historyCleanupTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            _historyCleanupCancellation.Dispose();
+        }
+
         await _compactionService.DisposeAsync().ConfigureAwait(false);
         List<IRuntimeProviderAdapter> providers;
         lock (_providerSync)
@@ -871,6 +901,7 @@ public sealed class LocalRuntime : IAsyncDisposable
         await _workerSupervisor.DisposeAsync().ConfigureAwait(false);
         await _blobStore.DisposeAsync().ConfigureAwait(false);
         await _skillCatalog.DisposeAsync().ConfigureAwait(false);
+        await FlushSqliteWritesAsync().ConfigureAwait(false);
         await _workspaceLock.DisposeAsync().ConfigureAwait(false);
         _maintenanceAudit.Dispose();
         _runGate.Dispose();
@@ -880,6 +911,63 @@ public sealed class LocalRuntime : IAsyncDisposable
                 alwaysWrite: true)
             .ConfigureAwait(false);
         await _diagnosticLog.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task FlushSqliteWritesAsync()
+    {
+        try
+        {
+            await SqliteWriteChannel.GetOrCreate(_databaseConnectionString)
+                .FlushAsync()
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await _diagnosticLog.TryWriteAsync(
+                    RuntimeDiagnosticLogLevel.Warning,
+                    "RuntimeWriteFlushFailed",
+                    alwaysWrite: false,
+                    exception: ex)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task CleanupSqliteHistoryAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await SqliteHistoryCleanup.CleanupAsync(
+                            _databaseConnectionString,
+                            _outboxRetention,
+                            _runIndexRetention,
+                            SqliteWriteChannel.GetOrCreate(_databaseConnectionString),
+                            ct)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    await _diagnosticLog.TryWriteAsync(
+                            RuntimeDiagnosticLogLevel.Warning,
+                            "HistoryCleanupFailed",
+                            alwaysWrite: false,
+                            exception: ex)
+                        .ConfigureAwait(false);
+                }
+
+                await Task.Delay(_historyCleanupInterval, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
     }
 
     private async IAsyncEnumerable<RuntimeEventEnvelope> RunNewSessionAsync(

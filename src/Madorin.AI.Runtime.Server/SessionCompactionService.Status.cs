@@ -26,7 +26,9 @@ internal sealed partial class SessionCompactionService
         var expert = selection?.ModeOptions as ExpertModeOptions;
         var promptHash = expert is null ? null : CompactionCacheKeyFactory.ExtractAgentPromptHashFromSnapshot(snapshot, expert.Agent.AgentId)
             ?? CompactionCacheKeyFactory.ComputeAgentPromptHash(expert.Agent.SystemPrompt);
-        var store = new ConversationStore(_dataDirectory);
+        var store = new ConversationStore(
+            _dataDirectory,
+            indexWriteChannel: SqliteWriteChannel.GetOrCreate(_databaseConnectionString));
         var source = await store.ReadCompactionSourceAsync(sessionId, ct).ConfigureAwait(false);
         var cache = await store.ReadCompactCacheAsync(sessionId, ct).ConfigureAwait(false);
         var resolution = SummaryProjectionResolver.Resolve(source, cache, promptHash, selection?.ToolCatalogVersion);
@@ -96,7 +98,9 @@ internal sealed partial class SessionCompactionService
         {
             return state;
         }
-        var store = new ConversationStore(_dataDirectory);
+        var store = new ConversationStore(
+            _dataDirectory,
+            indexWriteChannel: SqliteWriteChannel.GetOrCreate(_databaseConnectionString));
         var cache = await store.ReadCompactCacheAsync(state.SessionId, ct).ConfigureAwait(false);
         var source = await store.ReadCompactionSourceAsync(state.SessionId, ct).ConfigureAwait(false);
         var resolution = SummaryProjectionResolver.Resolve(source, cache);

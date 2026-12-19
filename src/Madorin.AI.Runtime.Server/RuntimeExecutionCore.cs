@@ -41,7 +41,9 @@ internal sealed class RuntimeExecutionCore(
     private readonly AgentContextComposer _agentContextComposer = agentContextComposer
         ?? throw new ArgumentNullException(nameof(agentContextComposer));
     private readonly string _dataDirectory = Path.GetFullPath(dataDirectory);
-    private readonly ConversationStore _conversationStore = new(dataDirectory);
+    private readonly ConversationStore _conversationStore = new(
+        dataDirectory,
+        indexWriteChannel: SqliteWriteChannel.GetOrCreate(databaseConnectionString));
     private readonly string _databaseConnectionString = databaseConnectionString;
     private readonly MemoryFileService _memoryFiles = memoryFiles
         ?? throw new ArgumentNullException(nameof(memoryFiles));

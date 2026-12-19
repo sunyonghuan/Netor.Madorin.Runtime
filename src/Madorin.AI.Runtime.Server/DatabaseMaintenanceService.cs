@@ -360,6 +360,91 @@ public static class DatabaseMaintenanceService
         }
     }
 
+    /// <summary>
+    /// Deletes expired acknowledged Outbox rows, idempotency keys, and terminal Run indexes
+    /// while holding the workspace lease.
+    /// </summary>
+    public static async Task<DatabaseHistoryPruneResult> PruneHistoryAsync(
+        string workspaceRoot,
+        string dataDirectory,
+        TimeSpan outboxRetention,
+        TimeSpan runIndexRetention,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
+        ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(
+            outboxRetention,
+            TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(
+            runIndexRetention,
+            TimeSpan.Zero);
+        var fullDataDirectory = Path.GetFullPath(dataDirectory);
+        if (!Directory.Exists(fullDataDirectory))
+        {
+            throw new DirectoryNotFoundException(
+                $"Data directory '{fullDataDirectory}' was not found.");
+        }
+
+        var databasePath = Path.Combine(fullDataDirectory, "state.db");
+        if (!File.Exists(databasePath))
+        {
+            throw new FileNotFoundException(
+                $"State database '{databasePath}' was not found.",
+                databasePath);
+        }
+
+        WorkspaceWriteLock workspaceLock;
+        try
+        {
+            workspaceLock = await WorkspaceWriteLock.AcquireAsync(
+                    workspaceRoot,
+                    "database-prune-" + Guid.NewGuid().ToString("N"),
+                    ct: ct)
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new DatabaseMaintenanceLockException(ex.Message, ex);
+        }
+
+        await using (workspaceLock.ConfigureAwait(false))
+        {
+            try
+            {
+                var connectionString = new SqliteConnectionStringBuilder
+                {
+                    DataSource = databasePath,
+                    Mode = SqliteOpenMode.ReadWrite,
+                    Cache = SqliteCacheMode.Private,
+                    Pooling = false,
+                    DefaultTimeout = 5
+                }.ToString();
+                var result = await SqliteHistoryCleanup.CleanupAsync(
+                        connectionString,
+                        outboxRetention,
+                        runIndexRetention,
+                        ct)
+                    .ConfigureAwait(false);
+                return new DatabaseHistoryPruneResult(
+                    fullDataDirectory,
+                    databasePath,
+                    result.DeletedOutboxRows,
+                    result.DeletedIdempotencyRows,
+                    result.DeletedRunIndexRows);
+            }
+            catch (Exception ex) when (ex is IOException
+                or UnauthorizedAccessException
+                or InvalidDataException
+                or SqliteException)
+            {
+                throw new DatabaseHistoryPruneException(
+                    $"Database history pruning failed: {ex.Message}",
+                    ex);
+            }
+        }
+    }
+
     /// <summary>Creates a read-only plan for a forward database migration.</summary>
     public static async Task<DatabaseMigrationPlan> PlanMigrationAsync(
         string dataDirectory,

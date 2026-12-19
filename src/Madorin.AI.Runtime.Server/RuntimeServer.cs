@@ -92,7 +92,9 @@ public sealed class RuntimeServer : IAsyncDisposable
         _instanceNameLock = instanceNameLock;
         _dataDirectory = options.DataDirectory;
         _databaseConnectionString = databaseConnectionString;
-        _conversationStore = new ConversationStore(options.DataDirectory);
+        _conversationStore = new ConversationStore(
+            options.DataDirectory,
+            indexWriteChannel: SqliteWriteChannel.GetOrCreate(databaseConnectionString));
         _handshakeSecret = options.HandshakeSecret
             ?? throw new ArgumentException("A handshake secret is required.", nameof(options));
         _timeProvider = options.TimeProvider;
@@ -470,6 +472,7 @@ public sealed class RuntimeServer : IAsyncDisposable
                 await Task.WhenAll(rootTasks).ConfigureAwait(false);
             }
             await DrainConnectionsAsync().ConfigureAwait(false);
+            await FlushSqliteWritesAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -514,6 +517,7 @@ public sealed class RuntimeServer : IAsyncDisposable
         _sessions.Clear();
         await _workerSupervisor.DisposeAsync().ConfigureAwait(false);
         await _blobStore.DisposeAsync().ConfigureAwait(false);
+        await FlushSqliteWritesAsync().ConfigureAwait(false);
         await _instanceLock.DisposeAsync().ConfigureAwait(false);
         await _instanceNameLock.DisposeAsync().ConfigureAwait(false);
         _eventDispatchGate.Dispose();
@@ -526,6 +530,25 @@ public sealed class RuntimeServer : IAsyncDisposable
                 alwaysWrite: true)
             .ConfigureAwait(false);
         await _diagnosticLog.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task FlushSqliteWritesAsync()
+    {
+        try
+        {
+            await SqliteWriteChannel.GetOrCreate(_databaseConnectionString)
+                .FlushAsync()
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await _diagnosticLog.TryWriteAsync(
+                    RuntimeDiagnosticLogLevel.Warning,
+                    "RuntimeWriteFlushFailed",
+                    alwaysWrite: false,
+                    exception: ex)
+                .ConfigureAwait(false);
+        }
     }
 
     private async Task AcceptConnectionsAsync(
@@ -3463,7 +3486,7 @@ public sealed class RuntimeServer : IAsyncDisposable
     {
         try
         {
-            var store = new ConversationStore(_dataDirectory);
+            var store = _conversationStore;
             return await store.GetHistoryMetadataAsync(sessionId, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)

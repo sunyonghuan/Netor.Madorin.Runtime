@@ -42,6 +42,14 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
         Assert.Contains("--to", migrate.Options.Select(static option => option.Name));
         Assert.Contains("--dry-run", migrate.Options.Select(static option => option.Name));
         Assert.DoesNotContain("--target", migrate.Options.Select(static option => option.Name));
+
+        var prune = database.Subcommands.Single(static command => command.Name == "prune");
+        Assert.Contains(
+            "--outbox-retention-days",
+            prune.Options.Select(static option => option.Name));
+        Assert.Contains(
+            "--run-index-retention-days",
+            prune.Options.Select(static option => option.Name));
     }
 
     [TestMethod]
@@ -951,6 +959,154 @@ public sealed class StandaloneDatabaseCommandsStage7Tests
             Assert.AreEqual(ExitCodes.GeneralError, exitCode, output.ToString());
             using var document = JsonDocument.Parse(output.ToString());
             Assert.AreEqual("error", document.RootElement.GetProperty("data").GetProperty("status").GetString());
+            AssertTreeEqual(before, await CaptureTreeAsync(fixture.Root));
+        }
+        finally
+        {
+            DeleteDirectory(fixture.Root);
+        }
+    }
+
+    [TestMethod]
+    public async Task DbPrune_RemovesOnlyExpiredHistoryAndReportsCounts()
+    {
+        var fixture = await CreateFixtureAsync();
+        try
+        {
+            await ExecuteAsync(
+                fixture.DataDirectory,
+                """
+                INSERT INTO event_outbox(
+                    gsn,
+                    run_id,
+                    run_sequence,
+                    message_type,
+                    payload,
+                    status,
+                    created_at,
+                    acked_at)
+                VALUES(
+                    9000001,
+                    'prune-old',
+                    0,
+                    'x',
+                    '{}',
+                    'acknowledged',
+                    '2020-01-01T00:00:00.0000000+00:00',
+                    '2020-01-01T00:00:00.0000000+00:00'),
+                    (
+                    9000002,
+                    'prune-recent',
+                    0,
+                    'x',
+                    '{}',
+                    'acknowledged',
+                    '2099-01-01T00:00:00.0000000+00:00',
+                    '2099-01-01T00:00:00.0000000+00:00');
+                """,
+                fixture.SessionId);
+            var output = new StringWriter();
+
+            var exitCode = Run(
+                [
+                    "db",
+                    "prune",
+                    "--workspace",
+                    fixture.Workspace,
+                    "--data-dir",
+                    fixture.DataDirectory,
+                    "--outbox-retention-days",
+                    "1",
+                    "--run-index-retention-days",
+                    "30",
+                    "--json"
+                ],
+                output,
+                new StringReader(string.Empty),
+                fixture.ConfigDirectory);
+
+            Assert.AreEqual(ExitCodes.Success, exitCode, output.ToString());
+            using var document = JsonDocument.Parse(output.ToString());
+            Assert.AreEqual(
+                "db prune",
+                document.RootElement.GetProperty("data").GetProperty("command").GetString());
+            Assert.AreEqual(
+                1,
+                document.RootElement.GetProperty("data").GetProperty("deletedOutboxRows").GetInt32());
+            var databasePath = Path.Combine(fixture.DataDirectory, "state.db");
+            Assert.AreEqual(
+                0L,
+                await ExecuteScalarFromDatabaseAsync(
+                    databasePath,
+                    "SELECT COUNT(*) FROM event_outbox WHERE run_id = 'prune-old';"));
+            Assert.AreEqual(
+                1L,
+                await ExecuteScalarFromDatabaseAsync(
+                    databasePath,
+                    "SELECT COUNT(*) FROM event_outbox WHERE run_id = 'prune-recent';"));
+        }
+        finally
+        {
+            DeleteDirectory(fixture.Root);
+        }
+    }
+
+    [TestMethod]
+    public async Task DbPrune_WorkspaceLockConflict_PreservesDatabase()
+    {
+        var fixture = await CreateFixtureAsync();
+        try
+        {
+            await using var workspaceLock = await WorkspaceWriteLock.AcquireAsync(
+                fixture.Workspace,
+                "prune-lock-holder",
+                ct: TestContext.CancellationToken);
+            var before = await CaptureTreeAsync(fixture.Root);
+            var output = new StringWriter();
+
+            var exitCode = Run(
+                ["db", "prune", "--workspace", fixture.Workspace, "--data-dir", fixture.DataDirectory, "--json"],
+                output,
+                new StringReader(string.Empty),
+                fixture.ConfigDirectory);
+
+            Assert.AreEqual(ExitCodes.WorkspaceError, exitCode, output.ToString());
+            AssertTreeEqual(before, await CaptureTreeAsync(fixture.Root));
+        }
+        finally
+        {
+            DeleteDirectory(fixture.Root);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(-1)]
+    public async Task DbPrune_InvalidRetention_ReturnsInvalidArgumentsWithoutWriting(int days)
+    {
+        var fixture = await CreateFixtureAsync();
+        try
+        {
+            var before = await CaptureTreeAsync(fixture.Root);
+            var output = new StringWriter();
+
+            var exitCode = Run(
+                [
+                    "db",
+                    "prune",
+                    "--workspace",
+                    fixture.Workspace,
+                    "--data-dir",
+                    fixture.DataDirectory,
+                    "--outbox-retention-days",
+                    days.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "--json"
+                ],
+                output,
+                new StringReader(string.Empty),
+                fixture.ConfigDirectory);
+
+            Assert.AreEqual(ExitCodes.InvalidArguments, exitCode, output.ToString());
             AssertTreeEqual(before, await CaptureTreeAsync(fixture.Root));
         }
         finally

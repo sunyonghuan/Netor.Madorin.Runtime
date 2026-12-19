@@ -12,6 +12,36 @@ public sealed class ConversationStoreTests
     public TestContext TestContext { get; set; }
 
     [TestMethod]
+    public async Task AppendMessage_WhenIndexChannelRejects_KeepsCanonicalHistoryRecoverable()
+    {
+        const string session = "rejected-index-write";
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            var ct = TestContext.CancellationToken;
+            var store = new ConversationStore(
+                root,
+                indexWriteChannel: new RejectingIndexWriteChannel());
+
+            var record = await store.AppendMessageAsync(
+                session,
+                CreateDraft("canonical survives rejected index write"),
+                ct);
+
+            Assert.AreEqual(1L, record.Sequence);
+            Assert.IsTrue(File.Exists(Path.Combine(root, "messages", session + ".jsonl")));
+            var recovered = new ConversationStore(root);
+            var records = await recovered.ReadAllAsync(session, ct);
+            Assert.HasCount(1, records);
+            Assert.AreEqual(record.MessageId, records[0].MessageId);
+        }
+        finally
+        {
+            DeleteTemporaryDirectory(root);
+        }
+    }
+
+    [TestMethod]
     public async Task SummaryTail_RequiresKnownRevisionStoreAndIntactPrefix()
     {
         const string session = "verified-summary";
@@ -1041,6 +1071,18 @@ public sealed class ConversationStoreTests
             "user",
             document.RootElement.Clone(),
             DateTimeOffset.UtcNow);
+    }
+
+    private sealed class RejectingIndexWriteChannel : IConversationIndexWriteChannel
+    {
+        public Task ExecuteAsync(
+            Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask> operation,
+            CancellationToken ct = default) =>
+            Task.FromException(new InvalidOperationException("Unexpected index write."));
+
+        public bool TryEnqueue(
+            Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask> operation) =>
+            false;
     }
 
     private static ConversationRecordV1 CreateRecord(

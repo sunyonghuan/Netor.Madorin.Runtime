@@ -42,6 +42,12 @@ internal static class DatabaseCommands
             dataDirectoryOption,
             output,
             configDirectory));
+        command.Subcommands.Add(CreatePrune(
+            jsonOption,
+            workspaceOption,
+            dataDirectoryOption,
+            output,
+            configDirectory));
         command.Subcommands.Add(CreateBackup(
             jsonOption,
             workspaceOption,
@@ -54,6 +60,103 @@ internal static class DatabaseCommands
             dataDirectoryOption,
             output,
             configDirectory));
+        return command;
+    }
+
+    private static Command CreatePrune(
+        Option<bool> jsonOption,
+        Option<string?> workspaceOption,
+        Option<string?> dataDirectoryOption,
+        TextWriter output,
+        string? configDirectory)
+    {
+        var command = new Command(
+            "prune",
+            "Delete expired local replay, idempotency, and Run index history.");
+        var outboxRetentionDaysOption = CommandOptions.Create<int?>(
+            "--outbox-retention-days",
+            "Delete acknowledged Outbox rows older than this many days; defaults to 7.");
+        var runIndexRetentionDaysOption = CommandOptions.Create<int?>(
+            "--run-index-retention-days",
+            "Delete terminal Run indexes older than this many days; defaults to 30.");
+        command.Options.Add(outboxRetentionDaysOption);
+        command.Options.Add(runIndexRetentionDaysOption);
+        command.SetAction(async parseResult =>
+        {
+            try
+            {
+                var outboxRetentionDays =
+                    parseResult.GetValue(outboxRetentionDaysOption) ?? 7;
+                var runIndexRetentionDays =
+                    parseResult.GetValue(runIndexRetentionDaysOption) ?? 30;
+                if (outboxRetentionDays <= 0 || runIndexRetentionDays <= 0)
+                {
+                    throw new ArgumentException(
+                        "Retention values must be positive whole numbers of days.");
+                }
+
+                var context = await StandaloneRuntimeContext.CreatePreparedAsync(
+                    parseResult.GetValue(workspaceOption),
+                    parseResult.GetValue(dataDirectoryOption),
+                    configDirectory);
+                var result = await DatabaseMaintenanceService.PruneHistoryAsync(
+                        context.WorkspaceRoot,
+                        context.DataDirectory,
+                        TimeSpan.FromDays(outboxRetentionDays),
+                        TimeSpan.FromDays(runIndexRetentionDays))
+                    .ConfigureAwait(false);
+                WritePruneResult(
+                    parseResult,
+                    jsonOption,
+                    output,
+                    outboxRetentionDays,
+                    runIndexRetentionDays,
+                    result);
+                return ExitCodes.Success;
+            }
+            catch (ArgumentException ex)
+            {
+                WriteMaintenanceError(
+                    parseResult,
+                    jsonOption,
+                    output,
+                    "db prune",
+                    ex.Message);
+                return ExitCodes.InvalidArguments;
+            }
+            catch (DatabaseMaintenanceLockException ex)
+            {
+                WriteMaintenanceError(
+                    parseResult,
+                    jsonOption,
+                    output,
+                    "db prune",
+                    ex.Message);
+                return ExitCodes.WorkspaceError;
+            }
+            catch (DatabaseHistoryPruneException ex)
+            {
+                WriteMaintenanceError(
+                    parseResult,
+                    jsonOption,
+                    output,
+                    "db prune",
+                    ex.Message);
+                return ExitCodes.GeneralError;
+            }
+            catch (Exception ex) when (ex is IOException
+                or UnauthorizedAccessException
+                or InvalidDataException)
+            {
+                WriteMaintenanceError(
+                    parseResult,
+                    jsonOption,
+                    output,
+                    "db prune",
+                    ex.Message);
+                return ExitCodes.GeneralError;
+            }
+        });
         return command;
     }
 
@@ -644,6 +747,42 @@ internal static class DatabaseCommands
         output.WriteLine(
             $"db vacuum: reclaimed {result.BytesReclaimed} byte(s); "
             + $"database is {result.BytesAfter} byte(s).");
+        output.WriteLine($"Database: {result.DatabasePath}");
+    }
+
+    private static void WritePruneResult(
+        ParseResult parseResult,
+        Option<bool> jsonOption,
+        TextWriter output,
+        int outboxRetentionDays,
+        int runIndexRetentionDays,
+        DatabaseHistoryPruneResult result)
+    {
+        if (CliOutput.IsJson(parseResult, jsonOption))
+        {
+            CliOutput.WriteJson(output, writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("command", "db prune");
+                writer.WriteString("status", "ok");
+                writer.WriteString("dataDirectory", result.DataDirectory);
+                writer.WriteString("databasePath", result.DatabasePath);
+                writer.WriteNumber("outboxRetentionDays", outboxRetentionDays);
+                writer.WriteNumber("runIndexRetentionDays", runIndexRetentionDays);
+                writer.WriteNumber("deletedOutboxRows", result.DeletedOutboxRows);
+                writer.WriteNumber(
+                    "deletedIdempotencyRows",
+                    result.DeletedIdempotencyRows);
+                writer.WriteNumber("deletedRunIndexRows", result.DeletedRunIndexRows);
+                writer.WriteEndObject();
+            });
+            return;
+        }
+
+        output.WriteLine(
+            $"db prune: removed {result.DeletedOutboxRows} Outbox row(s), "
+            + $"{result.DeletedIdempotencyRows} idempotency row(s), and "
+            + $"{result.DeletedRunIndexRows} Run index row(s).");
         output.WriteLine($"Database: {result.DatabasePath}");
     }
 

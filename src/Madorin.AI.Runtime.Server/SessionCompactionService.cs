@@ -113,7 +113,9 @@ internal sealed partial class SessionCompactionService : IDisposable, IAsyncDisp
             ?? (options.ProviderId is not null || options.ModelId is not null
                 ? "cli-override"
                 : "session-default");
-        var store = new ConversationStore(_dataDirectory);
+        var store = new ConversationStore(
+            _dataDirectory,
+            indexWriteChannel: SqliteWriteChannel.GetOrCreate(_databaseConnectionString));
         var source = await store.ReadCompactionSourceAsync(sessionId, ct).ConfigureAwait(false);
         if (options.Strategy is SessionCompactionStrategy.Summary)
         {

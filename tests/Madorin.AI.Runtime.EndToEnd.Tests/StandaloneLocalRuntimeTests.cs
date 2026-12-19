@@ -7,12 +7,14 @@ using Madorin.AI.Runtime.Cli.Config;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Contracts.Serialization;
 using Madorin.AI.Runtime.Entities;
+using Madorin.AI.Runtime.Persistence.Sqlite;
 using Madorin.AI.Runtime.Providers.Abstractions;
 using Madorin.AI.Runtime.Server;
 using Madorin.AI.Runtime.Services.Memory;
 using Madorin.AI.Runtime.Services.Prompt;
 using Madorin.AI.Runtime.Services.Tools;
 using Madorin.AI.Runtime.Transport.Abstractions;
+using Microsoft.Data.Sqlite;
 
 namespace Madorin.AI.Runtime.EndToEnd.Tests;
 
@@ -615,6 +617,128 @@ public sealed class StandaloneLocalRuntimeTests
     }
 
     [TestMethod]
+    public async Task StartAsync_InvalidHistoryCleanupOptions_AreRejectedBeforeDataCreation()
+    {
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            var workspace = Path.Combine(root, "workspace");
+            var dataDirectory = Path.Combine(root, "data");
+            var baseline = CreateOptions(
+                workspace,
+                dataDirectory,
+                new RecordingProvider());
+            var invalidOptions = new[]
+            {
+                baseline with { OutboxRetention = TimeSpan.Zero },
+                baseline with { RunIndexRetention = TimeSpan.FromSeconds(-1) },
+                baseline with { HistoryCleanupInterval = TimeSpan.Zero }
+            };
+
+            foreach (var options in invalidOptions)
+            {
+                await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(
+                    () => LocalRuntime.StartAsync(
+                        options,
+                        _testContext.CancellationToken));
+            }
+
+            Assert.IsFalse(Directory.Exists(dataDirectory));
+        }
+        finally
+        {
+            DeleteDirectory(root);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15_000, CooperativeCancellation = true)]
+    public async Task StartAsync_CleansAcknowledgedOutboxHistoryInBackground()
+    {
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            var workspace = Path.Combine(root, "workspace");
+            var dataDirectory = Path.Combine(root, "data");
+            await using (var connection = await DataDirectoryInitializer.InitializeAsync(
+                dataDirectory,
+                _testContext.CancellationToken))
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = """
+                    INSERT INTO event_outbox(
+                        gsn,
+                        run_id,
+                        run_sequence,
+                        message_type,
+                        payload,
+                        status,
+                        created_at,
+                        acked_at)
+                    VALUES(
+                        1,
+                        'run-old',
+                        0,
+                        'x',
+                        '{}',
+                        'acknowledged',
+                        '2020-01-01T00:00:00.0000000+00:00',
+                        '2020-01-01T00:00:00.0000000+00:00'),
+                        (
+                        2,
+                        'run-recent',
+                        0,
+                        'x',
+                        '{}',
+                        'acknowledged',
+                        '2099-01-01T00:00:00.0000000+00:00',
+                        '2099-01-01T00:00:00.0000000+00:00');
+                    """;
+                await command.ExecuteNonQueryAsync(_testContext.CancellationToken);
+            }
+
+            var options = CreateOptions(
+                    workspace,
+                    dataDirectory,
+                    new RecordingProvider()) with
+            {
+                OutboxRetention = TimeSpan.FromDays(1),
+                HistoryCleanupInterval = TimeSpan.FromMilliseconds(25)
+            };
+            await using var runtime = await LocalRuntime.StartAsync(
+                options,
+                _testContext.CancellationToken);
+            var databasePath = Path.Combine(dataDirectory, "state.db");
+            var oldRunCount = 1L;
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                oldRunCount = await CountOutboxRowsAsync(
+                    databasePath,
+                    "run-old",
+                    _testContext.CancellationToken);
+                if (oldRunCount == 0)
+                {
+                    break;
+                }
+
+                await Task.Delay(20, _testContext.CancellationToken);
+            }
+
+            Assert.AreEqual(0L, oldRunCount);
+            Assert.AreEqual(
+                1L,
+                await CountOutboxRowsAsync(
+                    databasePath,
+                    "run-recent",
+                    _testContext.CancellationToken));
+        }
+        finally
+        {
+            DeleteDirectory(root);
+        }
+    }
+
+    [TestMethod]
     [Timeout(15_000, CooperativeCancellation = true)]
     public async Task StartAsync_HostServerAndLocalRuntimeShareWorkspaceLock()
     {
@@ -1022,6 +1146,29 @@ public sealed class StandaloneLocalRuntimeTests
             Path.Combine(dataDirectory, "logs"),
             Guid.NewGuid().ToString("N"),
             _ => provider);
+
+    private static async Task<long> CountOutboxRowsAsync(
+        string databasePath,
+        string runId,
+        CancellationToken ct)
+    {
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString();
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(ct);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT COUNT(*)
+            FROM event_outbox
+            WHERE run_id = $runId;
+            """;
+        command.Parameters.AddWithValue("$runId", runId);
+        return (long)(await command.ExecuteScalarAsync(ct) ?? 0L);
+    }
 
     private static NextTurnSelection CreateSelection() =>
         new(

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Threading.Channels;
+using Madorin.AI.Runtime.Persistence.Files;
 using Microsoft.Data.Sqlite;
 
 namespace Madorin.AI.Runtime.Persistence.Sqlite;
@@ -9,7 +10,7 @@ namespace Madorin.AI.Runtime.Persistence.Sqlite;
 /// 面向同一 SQLite 数据源的单写队列。生产者只入队，后台写入器批量提交；
 /// 无结果写入失败只记录指标，有结果写入通过完成任务通知调用方。
 /// </summary>
-public sealed class SqliteWriteChannel : IAsyncDisposable
+public sealed class SqliteWriteChannel : IConversationIndexWriteChannel, IAsyncDisposable
 {
     private const int DefaultCapacity = 4096;
     private const int DefaultBatchSize = 256;
@@ -106,6 +107,13 @@ public sealed class SqliteWriteChannel : IAsyncDisposable
         return true;
     }
 
+    public bool TryEnqueue(
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask> operation)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        return TryEnqueue(new BestEffortWriteWork(operation));
+    }
+
     public Task<bool> EnqueueAsync(SqliteWriteWork work, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(work);
@@ -175,6 +183,26 @@ public sealed class SqliteWriteChannel : IAsyncDisposable
         Interlocked.Increment(ref _enqueued);
         return await work.Task.WaitAsync(ct).ConfigureAwait(false);
     }
+
+    public Task ExecuteAsync(
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask> operation,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        return ExecuteAsync(
+            async (connection, transaction, token) =>
+            {
+                await operation(connection, transaction, token).ConfigureAwait(false);
+                return true;
+            },
+            ct);
+    }
+
+    /// <summary>等待屏障之前已入队的全部写入提交或失败后再返回。</summary>
+    public Task FlushAsync(CancellationToken ct = default) =>
+        ExecuteAsync(
+            static (_, _, _) => ValueTask.CompletedTask,
+            ct);
 
     /// <summary>
     /// 分配 GSN 后在单写事务中执行有返回值的命令，并持久化 GSN 水位。
@@ -318,50 +346,59 @@ public sealed class SqliteWriteChannel : IAsyncDisposable
 
     private async Task FlushAsync(List<SqliteWriteWork> batch)
     {
-        await using var connection = new SqliteConnection(ConnectionString);
-        if (!await TryOpenAsync(connection).ConfigureAwait(false))
+        Exception? failure = null;
+        await using (var connection = new SqliteConnection(ConnectionString))
         {
-            Interlocked.Increment(ref _failedBatches);
-            Interlocked.Add(ref _dropped, batch.Count);
-            CompleteBatch(batch, new IOException("SQLite 写通道无法打开数据库连接。"));
-            return;
-        }
-
-        try
-        {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync()
-                .ConfigureAwait(false);
-            long? maximumGsn = null;
-            foreach (var work in batch)
+            if (!await TryOpenAsync(connection).ConfigureAwait(false))
             {
-                await work.ExecuteAsync(connection, transaction).ConfigureAwait(false);
-                if (work.AllocatedGsn is { } gsn
-                    && (maximumGsn is null || gsn > maximumGsn.Value))
+                failure = new IOException("SQLite 写通道无法打开数据库连接。");
+            }
+            else
+            {
+                try
                 {
-                    maximumGsn = gsn;
+                    await using var transaction = (SqliteTransaction)await connection
+                        .BeginTransactionAsync()
+                        .ConfigureAwait(false);
+                    long? maximumGsn = null;
+                    foreach (var work in batch)
+                    {
+                        await work.ExecuteAsync(connection, transaction).ConfigureAwait(false);
+                        if (work.AllocatedGsn is { } gsn
+                            && (maximumGsn is null || gsn > maximumGsn.Value))
+                        {
+                            maximumGsn = gsn;
+                        }
+                    }
+
+                    if (maximumGsn is { } allocatedGsn)
+                    {
+                        await AdvanceGsnWatermarkAsync(
+                            connection,
+                            transaction,
+                            checked(allocatedGsn + 1)).ConfigureAwait(false);
+                    }
+
+                    await transaction.CommitAsync().ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
                 }
             }
+        }
 
-            if (maximumGsn is { } allocatedGsn)
-            {
-                await AdvanceGsnWatermarkAsync(
-                    connection,
-                    transaction,
-                    checked(allocatedGsn + 1)).ConfigureAwait(false);
-            }
-
-            await transaction.CommitAsync().ConfigureAwait(false);
+        if (failure is null)
+        {
             Interlocked.Add(ref _completed, batch.Count);
             CompleteBatch(batch, error: null);
             NotifyCommitted(batch);
+            return;
         }
-        catch (Exception exception)
-        {
-            Interlocked.Increment(ref _failedBatches);
-            Interlocked.Add(ref _dropped, batch.Count);
-            CompleteBatch(batch, exception);
-        }
+
+        Interlocked.Increment(ref _failedBatches);
+        Interlocked.Add(ref _dropped, batch.Count);
+        CompleteBatch(batch, failure);
     }
 
     private async Task<long> AllocateGsnCoreAsync(CancellationToken ct)
@@ -535,6 +572,17 @@ public sealed class SqliteWriteChannel : IAsyncDisposable
                 _completion.TrySetException(error);
             }
         }
+    }
+
+    private sealed class BestEffortWriteWork(
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask> execute)
+        : SqliteWriteWork
+    {
+        public override ValueTask ExecuteAsync(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            CancellationToken ct = default) =>
+            execute(connection, transaction, ct);
     }
 }
 
