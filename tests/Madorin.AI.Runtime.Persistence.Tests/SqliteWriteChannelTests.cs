@@ -742,6 +742,99 @@ public sealed class SqliteWriteChannelTests
         }
     }
 
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task ConversationStore_ConcurrentIndexRepairAndAppend_DoesNotLockDatabase()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(),
+            "madorin-write-channel-tests",
+            Guid.NewGuid().ToString("N"));
+        var dataDirectory = Path.Combine(root, "data");
+        var path = Path.Combine(dataDirectory, "state.db");
+        Directory.CreateDirectory(dataDirectory);
+        try
+        {
+            var connectionString = $"Data Source={path};Pooling=False";
+            await using (var connection = new SqliteConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.CancellationToken);
+                await SqliteSchema.EnsureCreatedAsync(
+                    connection,
+                    TestContext.CancellationToken);
+            }
+
+            var channel = SqliteWriteChannel.GetOrCreate(connectionString);
+            var seedStore = new ConversationStore(
+                dataDirectory,
+                indexWriteChannel: channel);
+            const string session = "concurrent-index-session";
+            for (var index = 0; index < 100; index++)
+            {
+                await seedStore.AppendMessageAsync(
+                    session,
+                    CreateDraft($"seed-{index}"),
+                    TestContext.CancellationToken);
+            }
+
+            await channel.FlushAsync(TestContext.CancellationToken);
+            var before = Scalar(
+                path,
+                $"SELECT COUNT(*) FROM message_index WHERE session_id = '{session}';");
+            Assert.AreEqual(100L, before);
+
+            using var start = new ManualResetEventSlim(false);
+            var tasks = Enumerable.Range(0, 4)
+                .Select(index => Task.Run(
+                    async () =>
+                    {
+                        var store = new ConversationStore(
+                            dataDirectory,
+                            indexWriteChannel: channel);
+                        start.Wait(TestContext.CancellationToken);
+                        for (var attempt = 0; attempt < 8; attempt++)
+                        {
+                            await store.ReadAllAsync(
+                                session,
+                                TestContext.CancellationToken);
+                            await store.AppendMessageAsync(
+                                session,
+                                CreateDraft($"writer-{index}-{attempt}"),
+                                TestContext.CancellationToken);
+                        }
+                    },
+                    TestContext.CancellationToken))
+                .ToArray();
+
+            start.Set();
+            await Task.WhenAll(tasks);
+            await channel.FlushAsync(TestContext.CancellationToken);
+
+            Assert.AreEqual(
+                132L,
+                Scalar(
+                    path,
+                    $"SELECT COUNT(*) FROM message_index WHERE session_id = '{session}';"));
+            Assert.HasCount(
+                132,
+                await new ConversationStore(dataDirectory).ReadAllAsync(
+                    session,
+                    TestContext.CancellationToken));
+            Assert.AreEqual(0L, channel.FailedBatchCount);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            TryDelete(path);
+            TryDelete(path + "-wal");
+            TryDelete(path + "-shm");
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken ct)
     {
         for (var i = 0; i < 100; i++)

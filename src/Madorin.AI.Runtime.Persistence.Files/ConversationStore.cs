@@ -16,6 +16,8 @@ public sealed class ConversationStore
     private const string DefaultMode = "Expert";
     private const string HeaderSchema = "madorin.conversation.v1";
     private static readonly byte[] NewLineBytes = "\n"u8.ToArray();
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> CanonicalGates =
+        new(StringComparer.Ordinal);
 
     private readonly string _dataDirectory;
     private readonly string _databasePath;
@@ -66,39 +68,48 @@ public sealed class ConversationStore
             await state.Gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await EnsureInitializedAsync(
+                var canonicalGate = GetCanonicalGate(path);
+                await canonicalGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await EnsureInitializedAsync(
+                            sessionId,
+                            path,
+                            state,
+                            ct,
+                            deferIndexWrites: true)
+                        .ConfigureAwait(false);
+                    var existing = await FindMessageByIdCoreAsync(
                         sessionId,
                         path,
-                        state,
-                        ct,
-                        deferIndexWrites: true)
-                    .ConfigureAwait(false);
-                var existing = await FindMessageByIdCoreAsync(
-                    sessionId,
-                    path,
-                    record.MessageId,
-                    ct).ConfigureAwait(false);
-                if (existing is not null)
-                {
-                    if (!string.Equals(existing.InvocationId, record.InvocationId, StringComparison.Ordinal)
-                        || !string.Equals(existing.AgentId, record.AgentId, StringComparison.Ordinal)
-                        || !string.Equals(existing.Role, record.Role, StringComparison.Ordinal))
+                        record.MessageId,
+                        ct).ConfigureAwait(false);
+                    if (existing is not null)
                     {
-                        throw new InvalidOperationException(
-                            $"Message ID '{record.MessageId}' is already bound to a different canonical message.");
+                        if (!string.Equals(existing.InvocationId, record.InvocationId, StringComparison.Ordinal)
+                            || !string.Equals(existing.AgentId, record.AgentId, StringComparison.Ordinal)
+                            || !string.Equals(existing.Role, record.Role, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException(
+                                $"Message ID '{record.MessageId}' is already bound to a different canonical message.");
+                        }
+
+                        return;
                     }
 
-                    return;
-                }
+                    if (record.Sequence != state.LastSequence + 1)
+                    {
+                        throw new InvalidOperationException(
+                            $"Message sequence {record.Sequence} does not follow {state.LastSequence} for Session '{sessionId}'.");
+                    }
 
-                if (record.Sequence != state.LastSequence + 1)
+                    await AppendAllocatedRecordAsync(sessionId, mode, path, state, record)
+                        .ConfigureAwait(false);
+                }
+                finally
                 {
-                    throw new InvalidOperationException(
-                        $"Message sequence {record.Sequence} does not follow {state.LastSequence} for Session '{sessionId}'.");
+                    canonicalGate.Release();
                 }
-
-                await AppendAllocatedRecordAsync(sessionId, mode, path, state, record)
-                    .ConfigureAwait(false);
             }
             finally
             {
@@ -134,27 +145,36 @@ public sealed class ConversationStore
             await state.Gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await EnsureInitializedAsync(
-                        sessionId,
-                        path,
-                        state,
-                        ct,
-                        deferIndexWrites: true)
-                    .ConfigureAwait(false);
-                ct.ThrowIfCancellationRequested();
-                var record = new ConversationRecordV1(
-                    Guid.NewGuid().ToString("N"),
-                    state.LastSequence + 1,
-                    message.InvocationId,
-                    message.AgentId,
-                    message.Role,
-                    message.Content.Clone(),
-                    message.Timestamp,
-                    message.UsageReference,
-                    message.SummaryMetadata?.Clone());
-                await AppendAllocatedRecordAsync(sessionId, mode, path, state, record)
-                    .ConfigureAwait(false);
-                return record;
+                var canonicalGate = GetCanonicalGate(path);
+                await canonicalGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await EnsureInitializedAsync(
+                            sessionId,
+                            path,
+                            state,
+                            ct,
+                            deferIndexWrites: true)
+                        .ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    var record = new ConversationRecordV1(
+                        Guid.NewGuid().ToString("N"),
+                        state.LastSequence + 1,
+                        message.InvocationId,
+                        message.AgentId,
+                        message.Role,
+                        message.Content.Clone(),
+                        message.Timestamp,
+                        message.UsageReference,
+                        message.SummaryMetadata?.Clone());
+                    await AppendAllocatedRecordAsync(sessionId, mode, path, state, record)
+                        .ConfigureAwait(false);
+                    return record;
+                }
+                finally
+                {
+                    canonicalGate.Release();
+                }
             }
             finally
             {
@@ -265,21 +285,30 @@ public sealed class ConversationStore
 
     private async Task<ScanResult> ReadCanonicalAsync(string sessionId, string path, SessionState state, CancellationToken ct)
     {
-        state.CheckFile(path);
-        await RepairCoreAsync(sessionId, path, ct).ConfigureAwait(false);
-        var stamp = FileStamp.Read(path);
-        var scan = await ScanAsync(sessionId, path, ct).ConfigureAwait(false);
-        state.LastSequence = scan.LastSequence;
-        await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
-        if (FileStamp.Read(path) != stamp)
+        var canonicalGate = GetCanonicalGate(path);
+        await canonicalGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            state.Invalidate();
-            throw new IOException("Conversation changed during canonical scan.");
+            state.CheckFile(path);
+            await RepairCoreAsync(sessionId, path, ct).ConfigureAwait(false);
+            var stamp = FileStamp.Read(path);
+            var scan = await ScanAsync(sessionId, path, ct).ConfigureAwait(false);
+            state.LastSequence = scan.LastSequence;
+            await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
+            if (FileStamp.Read(path) != stamp)
+            {
+                state.Invalidate();
+                throw new IOException("Conversation changed during canonical scan.");
+            }
+            state.Stamp = stamp;
+            state.IsInitialized = true;
+            state.NeedsIndexRepair = false;
+            return scan;
         }
-        state.Stamp = stamp;
-        state.IsInitialized = true;
-        state.NeedsIndexRepair = false;
-        return scan;
+        finally
+        {
+            canonicalGate.Release();
+        }
     }
 
     private async Task<IReadOnlyList<ConversationRecordV1>?> TryReadTailAsync(string sessionId, string path,
@@ -563,12 +592,21 @@ public sealed class ConversationStore
         await state.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var repaired = await RepairCoreAsync(sessionId, path, ct).ConfigureAwait(false);
-            var scan = await ScanAsync(sessionId, path, ct).ConfigureAwait(false);
-            state.LastSequence = scan.LastSequence;
-            state.IsInitialized = true;
-            await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
-            return repaired;
+            var canonicalGate = GetCanonicalGate(path);
+            await canonicalGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var repaired = await RepairCoreAsync(sessionId, path, ct).ConfigureAwait(false);
+                var scan = await ScanAsync(sessionId, path, ct).ConfigureAwait(false);
+                state.LastSequence = scan.LastSequence;
+                state.IsInitialized = true;
+                await SynchronizeIndexesAsync(sessionId, scan.Records, ct).ConfigureAwait(false);
+                return repaired;
+            }
+            finally
+            {
+                canonicalGate.Release();
+            }
         }
         finally
         {
@@ -844,7 +882,7 @@ public sealed class ConversationStore
         {
             Mode = FileMode.OpenOrCreate,
             Access = FileAccess.ReadWrite,
-            Share = FileShare.Read,
+            Share = FileShare.ReadWrite,
             BufferSize = 4096,
             Options = FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough
         });
@@ -918,6 +956,11 @@ public sealed class ConversationStore
     private SessionState GetSessionState(string sessionId) =>
         _sessionStates.GetOrAdd(sessionId, static _ => new SessionState());
 
+    private static SemaphoreSlim GetCanonicalGate(string path) =>
+        CanonicalGates.GetOrAdd(
+            Path.GetFullPath(path),
+            static _ => new SemaphoreSlim(1, 1));
+
     private void EnterWriteQueue(SessionState state)
     {
         var pendingWrites = Interlocked.Increment(ref state.PendingWrites);
@@ -977,7 +1020,7 @@ public sealed class ConversationStore
         {
             Mode = FileMode.Open,
             Access = FileAccess.Write,
-            Share = FileShare.Read,
+            Share = FileShare.ReadWrite,
             BufferSize = 4096,
             Options = FileOptions.Asynchronous | FileOptions.WriteThrough
         }))
@@ -1931,7 +1974,7 @@ public sealed class ConversationStore
         {
             Mode = FileMode.Open,
             Access = FileAccess.Read,
-            Share = FileShare.Read,
+            Share = FileShare.ReadWrite,
             BufferSize = 64 * 1024,
             Options = FileOptions.Asynchronous | FileOptions.SequentialScan
         });
@@ -1951,8 +1994,13 @@ public sealed class ConversationStore
             return hashes;
         }
 
-        await using var stream = new FileStream(canonicalPath, FileMode.Open, FileAccess.Read,
-            FileShare.Read, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var stream = new FileStream(
+            canonicalPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite,
+            64 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
