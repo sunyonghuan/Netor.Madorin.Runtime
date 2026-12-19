@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-    <MadorinRuntimeContractsVersion>0.1.144</MadorinRuntimeContractsVersion>
+    <MadorinRuntimeContractsVersion>0.1.145</MadorinRuntimeContractsVersion>
   </PropertyGroup>
 
   <ItemGroup>
