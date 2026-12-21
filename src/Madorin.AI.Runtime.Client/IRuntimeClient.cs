@@ -103,6 +103,11 @@ public interface IRuntimeClient : IAsyncDisposable
         CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This Runtime client implementation does not support round-based history pages.");
 
+    public ValueTask<SessionHistoryRoundsBatchReadResult> ReadSessionHistoryRoundsBatchAsync(
+        SessionHistoryRoundsBatchReadParameters parameters,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This Runtime client implementation does not support batch history reads.");
+
     public ValueTask<SessionCompactionResultDto> CompactSessionAsync(
         SessionCompactionRequest request,
         CancellationToken cancellationToken = default) =>

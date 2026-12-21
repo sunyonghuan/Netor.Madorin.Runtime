@@ -1251,6 +1251,55 @@ public sealed partial class RuntimeClient : IRuntimeClient
     private static bool IsResponseTooLarge(InvalidOperationException error) =>
         error.Message.Contains("Runtime RPC failed (-32099)", StringComparison.Ordinal);
 
+    public async ValueTask<SessionHistoryRoundsBatchReadResult> ReadSessionHistoryRoundsBatchAsync(
+        SessionHistoryRoundsBatchReadParameters parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentNullException.ThrowIfNull(parameters.SessionIds);
+        try
+        {
+            return await ReadBatchCoreAsync(parameters, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+            when (ex.Message.Contains("Runtime RPC failed (-32601)", StringComparison.Ordinal))
+        {
+            throw new NotSupportedException(
+                "This Runtime does not support batch history reads.", ex);
+        }
+    }
+
+    /// <summary>
+    /// Reads a batch, splitting it in half when the response does not fit in one frame.
+    /// A single session that is still too large is rethrown; it cannot be split further.
+    /// </summary>
+    private async Task<SessionHistoryRoundsBatchReadResult> ReadBatchCoreAsync(
+        SessionHistoryRoundsBatchReadParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await SendControlRequestAsync(
+                    MessageTypes.SessionHistoryRoundsBatchRead,
+                    parameters,
+                    RuntimeJsonContext.Default.SessionHistoryRoundsBatchReadResult,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (IsResponseTooLarge(ex) && parameters.SessionIds.Length > 1)
+        {
+            var middle = parameters.SessionIds.Length / 2;
+            var left = await ReadBatchCoreAsync(
+                new SessionHistoryRoundsBatchReadParameters(parameters.SessionIds[..middle]),
+                cancellationToken).ConfigureAwait(false);
+            var right = await ReadBatchCoreAsync(
+                new SessionHistoryRoundsBatchReadParameters(parameters.SessionIds[middle..]),
+                cancellationToken).ConfigureAwait(false);
+            return new SessionHistoryRoundsBatchReadResult(
+                [.. left.Items, .. right.Items]);
+        }
+    }
+
     public ValueTask<SessionCompactionResultDto> CompactSessionAsync(
         SessionCompactionRequest request,
         CancellationToken cancellationToken = default)
@@ -1358,7 +1407,9 @@ public sealed partial class RuntimeClient : IRuntimeClient
         }
 
         var generation = Interlocked.Read(ref _controlGeneration);
-        var readingHistory = method is MessageTypes.SessionHistoryRead or MessageTypes.SessionHistoryRoundsRead;
+        var readingHistory = method is MessageTypes.SessionHistoryRead
+            or MessageTypes.SessionHistoryRoundsRead
+            or MessageTypes.SessionHistoryRoundsBatchRead;
         if (readingHistory && !_historyReader && _negotiatedCapabilities?.HistoryResponseChunks != true)
         {
             return await ReadOnIsolatedControlAsync(method, parameters, cancellationToken).ConfigureAwait(false);

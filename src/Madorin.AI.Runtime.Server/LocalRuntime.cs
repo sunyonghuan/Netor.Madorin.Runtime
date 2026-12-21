@@ -1684,7 +1684,7 @@ public sealed class LocalRuntime : IAsyncDisposable
             blocks);
     }
 
-    private static ContentBlock[] DeserializeHistoryContent(JsonElement content)
+    internal static ContentBlock[] DeserializeHistoryContent(JsonElement content)
     {
         if (content.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
         {

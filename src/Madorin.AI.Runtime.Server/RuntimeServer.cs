@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using Madorin.AI.Runtime.Contracts;
 using Madorin.AI.Runtime.Contracts.Serialization;
@@ -1301,6 +1302,12 @@ public sealed class RuntimeServer : IAsyncDisposable
                 .ConfigureAwait(false);
         }
 
+        if (string.Equals(request.Method, MessageTypes.SessionHistoryRoundsBatchRead, StringComparison.Ordinal))
+        {
+            return await CreateSessionHistoryRoundsBatchReadResponseAsync(request, repository, ct)
+                .ConfigureAwait(false);
+        }
+
         if (string.Equals(request.Method, MessageTypes.SessionSelectionUpdate, StringComparison.Ordinal))
         {
             return await CreateSessionSelectionUpdateResponseAsync(request, repository, ct)
@@ -1887,6 +1894,120 @@ public sealed class RuntimeServer : IAsyncDisposable
             messages = messages[..(messages.Length / 2)];
             hasMore = true;
         }
+    }
+
+    private async Task<JsonRpcResponse> CreateSessionHistoryRoundsBatchReadResponseAsync(
+        JsonRpcRequest request,
+        SqliteSessionRepository repository,
+        CancellationToken ct)
+    {
+        var parameters = request.Params is { } json
+            ? json.Deserialize(RuntimeJsonContext.Default.SessionHistoryRoundsBatchReadParameters)
+            : null;
+        if (parameters?.SessionIds is null
+            || parameters.SessionIds.Length is 0 or > MaximumBatchReadSessions
+            || parameters.SessionIds.Any(string.IsNullOrWhiteSpace))
+        {
+            return Error(request.Id, -32602, "The session.history.rounds.batchRead parameters are invalid.");
+        }
+
+        // 会话之间互不依赖，并行读取；限制并发避免一次请求同时打开过多文件。
+        using var gate = new SemaphoreSlim(BatchReadConcurrency);
+        try
+        {
+            var items = await Task.WhenAll(parameters.SessionIds
+                    .Distinct(StringComparer.Ordinal)
+                    .Select(sessionId => ReadLatestRoundTextAsync(sessionId, repository, gate, ct)))
+                .ConfigureAwait(false);
+            var found = new List<SessionHistoryRoundsBatchItem>(items.Length);
+            foreach (var item in items)
+            {
+                if (item is not null)
+                {
+                    found.Add(item);
+                }
+            }
+
+            var result = new SessionHistoryRoundsBatchReadResult(
+                [.. found]);
+            return new JsonRpcResponse(
+                "2.0",
+                request.Id,
+                JsonSerializer.SerializeToElement(
+                    result, RuntimeJsonContext.Default.SessionHistoryRoundsBatchReadResult));
+        }
+        catch (InvalidDataException exception)
+        {
+            return Error(request.Id, -32000, $"The latest round could not be read: {exception.Message}");
+        }
+    }
+
+    /// <summary>Upper bound of sessions accepted by one batch read.</summary>
+    private const int MaximumBatchReadSessions = 200;
+
+    /// <summary>How many session files a batch read may touch at the same time.</summary>
+    private const int BatchReadConcurrency = 8;
+
+    private async Task<SessionHistoryRoundsBatchItem?> ReadLatestRoundTextAsync(
+        string sessionId,
+        SqliteSessionRepository repository,
+        SemaphoreSlim gate,
+        CancellationToken ct)
+    {
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            // 会话已被删除时跳过这一条，不让一个过期标识导致整批失败。
+            if (await repository.GetSessionSnapshotAsync(sessionId, ct).ConfigureAwait(false) is null)
+            {
+                return null;
+            }
+
+            var page = await _conversationStore.ReadRoundsPageAsync(
+                    sessionId,
+                    1,
+                    null,
+                    new ConversationReadOptions(ConversationBlobReadMode.Metadata),
+                    ct)
+                .ConfigureAwait(false);
+            return new SessionHistoryRoundsBatchItem(
+                sessionId,
+                [.. page.Records.Select(MapTextOnlyHistoryMessage)]);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static SessionHistoryMessage MapTextOnlyHistoryMessage(ConversationRecordV1 record)
+    {
+        // 与宿主历史投影一致：多个文本块之间用空行分隔，保证列表摘要逐字相同。
+        // 只保留文本块，推理与工具正文不参与摘要，因此不读取也不传输。
+        var text = new StringBuilder();
+        foreach (var block in LocalRuntime.DeserializeHistoryContent(record.Content).OfType<TextContentBlock>())
+        {
+            if (string.IsNullOrEmpty(block.Text))
+            {
+                continue;
+            }
+
+            if (text.Length > 0)
+            {
+                text.AppendLine().AppendLine();
+            }
+
+            text.Append(block.Text);
+        }
+
+        return new SessionHistoryMessage(
+            record.MessageId,
+            record.Sequence,
+            record.InvocationId,
+            record.AgentId,
+            record.Role,
+            record.Timestamp,
+            text.Length == 0 ? [] : [new TextContentBlock(text.ToString())]);
     }
 
     private async Task<JsonRpcResponse> CreateSessionHistoryRoundsReadResponseAsync(

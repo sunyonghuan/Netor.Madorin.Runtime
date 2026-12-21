@@ -495,6 +495,159 @@ Runtime 收到确认后，可以安全地清理已确认的事件缓存。
 }
 ```
 
+### 读取会话历史（按轮次分页）
+
+**方法：`session.history.rounds.read`**
+
+按完整的用户轮次读取聊天显示历史。一轮从一条顶层 `user` 记录开始，到下一条 `user` 记录之前结束。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `sessionId` | string | 是 | 会话标识 |
+| `roundCount` | int | 否 | 读取的轮数，1 至 100，默认 30 |
+| `beforeSequence` | long | 否 | 只读取序号小于该值的记录，用于向更早翻页 |
+| `includeReasoning` | bool | 否 | 是否返回推理内容，默认 `true` |
+| `includeToolCalls` | bool | 否 | 是否返回工具调用与结果，默认 `true` |
+| `blobMode` | string | 否 | 附件读取方式，默认 `metadata` |
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "method": "session.history.rounds.read",
+  "params": {
+    "sessionId": "session-123",
+    "roundCount": 1
+  }
+}
+```
+
+**响应：**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "result": {
+    "messages": [
+      {
+        "messageId": "m-1",
+        "sequence": 7,
+        "invocationId": "inv-3",
+        "agentId": "default",
+        "role": "user",
+        "timestamp": "2026-09-18T12:00:00Z",
+        "content": [{"type": "text", "text": "帮我检查这段代码"}]
+      },
+      {
+        "messageId": "m-2",
+        "sequence": 8,
+        "invocationId": "inv-3",
+        "agentId": "default",
+        "role": "assistant",
+        "timestamp": "2026-09-18T12:00:05Z",
+        "content": [{"type": "text", "text": "没有发现问题。"}]
+      }
+    ],
+    "oldestUserSequence": 7,
+    "hasOlder": true
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `messages[]` | 本页的消息，按 `sequence` 升序 |
+| `oldestUserSequence` | 本页最早一条 `user` 记录的序号；把它作为下一次的 `beforeSequence` 可以继续向更早翻页 |
+| `hasOlder` | 是否还有更早的轮次 |
+
+`content` 是内容块数组，由 `type` 区分：`text`、`reasoning`、`tool_call`、`tool_result`、`blob_ref`。
+
+会话不存在时返回 `-32004`。参数无效时返回 `-32602`。
+
+### 批量读取最新一轮
+
+**方法：`session.history.rounds.batchRead`**（Runtime 0.1.148 起）
+
+一次请求读取多个会话各自最新的一轮，供宿主的会话列表、任务列表生成摘要。与逐个调用 `session.history.rounds.read` 相比，它减少了请求次数，但每个会话的读取成本不变，对话数量很多时耗时仍会随之增长。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `sessionIds` | string[] | 是 | 会话标识，1 至 200 个 |
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "method": "session.history.rounds.batchRead",
+  "params": {
+    "sessionIds": ["session-123", "session-456"]
+  }
+}
+```
+
+**响应：**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": {
+    "items": [
+      {
+        "sessionId": "session-123",
+        "messages": [
+          {
+            "messageId": "m-7",
+            "sequence": 7,
+            "invocationId": "inv-3",
+            "agentId": "default",
+            "role": "user",
+            "timestamp": "2026-09-18T12:00:00Z",
+            "content": [{"type": "text", "text": "帮我检查这段代码"}]
+          },
+          {
+            "messageId": "m-8",
+            "sequence": 8,
+            "invocationId": "inv-3",
+            "agentId": "default",
+            "role": "assistant",
+            "timestamp": "2026-09-18T12:00:05Z",
+            "content": [{"type": "text", "text": "没有发现问题。"}]
+          }
+        ]
+      },
+      {
+        "sessionId": "session-456",
+        "messages": []
+      }
+    ]
+  }
+}
+```
+
+与 `session.history.rounds.read` 的差异：
+
+| 行为 | `session.history.rounds.read` | `session.history.rounds.batchRead` |
+| --- | --- | --- |
+| 每次读取的会话数 | 1 个 | 最多 200 个 |
+| 读取范围 | 可指定轮数并向更早翻页 | 只读最新一轮，不能翻页 |
+| 内容 | 推理、工具调用与结果、附件按参数返回 | 只有 `text` 内容块 |
+| 分页字段 | 返回 `oldestUserSequence` 与 `hasOlder` | 不返回 |
+| 会话不存在 | 返回 `-32004` | 在结果中省略该会话，不影响其它会话 |
+
+同一条消息有多个文本块时，`text` 是这些文本块按空行拼接后的结果，因此每条消息最多只有一个 `text` 块。
+
+一轮必须从一条 `user` 记录开始。会话里只有 `assistant` 或 `tool` 记录、之前没有任何 `user` 记录时，这些记录不属于任何完整轮次，该会话的 `messages` 为空数组。
+
+会话存在但没有任何消息时，`messages` 为空数组。重复的 `sessionId` 只读取一次。
+
+一次请求的响应可能很大。请求带 `acceptResponseChunks: true` 时，超过单帧上限的响应分块传输，由 SDK 重组后返回；不带时，超过单帧上限会返回 `-32099`（响应超过传输上限）。`session.history.rounds.read` 在不带该标志时由 Runtime 自动减少轮数重试，`session.history.rounds.batchRead` 没有这种服务端重试，需要调用方减少每次请求的会话数。Client SDK 会带该标志，并在收到 `-32099` 时自动把请求对半拆分重试。
+
+`sessionIds` 为空、超过 200 个或含空白标识时返回 `-32602`。读取到损坏的轮次记录时返回 `-32000`。
+
+旧版 Runtime 不认识该方法时返回 `-32601`，调用方应据此退回逐个调用 `session.history.rounds.read`。
+
 ### Meeting 插话 / 暂停 / 续跑校验
 
 | 方法 | 作用 |

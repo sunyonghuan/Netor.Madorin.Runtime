@@ -257,6 +257,21 @@ public interface IRuntimeClient : IAsyncDisposable
         string sessionId,
         CancellationToken cancellationToken = default);
     
+    // 读取会话历史
+    ValueTask<SessionHistoryReadResult> ReadSessionHistoryAsync(
+        SessionHistoryReadParameters parameters,
+        CancellationToken cancellationToken = default);
+    
+    // 按完整用户轮次读取聊天显示历史，可向更早翻页
+    ValueTask<SessionHistoryRoundsReadResult> ReadSessionHistoryRoundsAsync(
+        SessionHistoryRoundsReadParameters parameters,
+        CancellationToken cancellationToken = default);
+    
+    // 一次读取多个会话各自最新的一轮，只含文本内容（Client 0.1.148 起）
+    ValueTask<SessionHistoryRoundsBatchReadResult> ReadSessionHistoryRoundsBatchAsync(
+        SessionHistoryRoundsBatchReadParameters parameters,
+        CancellationToken cancellationToken = default);
+    
     // 工具目录管理
     ValueTask<ToolCatalogUpdateResponse> ReplaceToolCatalogAsync(
         ToolCatalogReplaceRequest request,
@@ -549,6 +564,88 @@ if (result.Success)
     Console.WriteLine($"Resumed session with {result.MessageCount} messages");
 }
 ```
+
+### 读取会话历史
+
+按完整的用户轮次读取聊天显示历史。一轮从一条用户消息开始，到下一条用户消息之前结束，工具调用和结果跟随所属轮次一起返回。
+
+```csharp
+// 读取最近 10 轮
+var page = await client.ReadSessionHistoryRoundsAsync(new SessionHistoryRoundsReadParameters(
+    sessionId,
+    RoundCount: 10));
+
+foreach (var message in page.Messages)
+{
+    foreach (var block in message.Content.OfType<TextContentBlock>())
+    {
+        Console.WriteLine($"{message.Role}: {block.Text}");
+    }
+}
+
+// 继续向更早翻页
+if (page.HasOlder)
+{
+    var older = await client.ReadSessionHistoryRoundsAsync(new SessionHistoryRoundsReadParameters(
+        sessionId,
+        RoundCount: 10,
+        BeforeSequence: page.OldestUserSequence));
+}
+```
+
+`Content` 是内容块数组，用 `type` 区分类型，对应 `TextContentBlock`、`ReasoningContentBlock`、`ToolCallContentBlock`、`ToolResultContentBlock` 和 `BlobRefContentBlock`。只想显示正文时把 `IncludeReasoning` 和 `IncludeToolCalls` 设为 `false`，可以减少传输量。
+
+会话不存在时调用失败，抛出 `InvalidOperationException`，消息以 `Runtime RPC failed (-32004)` 开头。调用前可先用 `GetSessionAsync` 确认会话存在。
+
+### 批量读取最新一轮
+
+列表页面通常只需要每个会话最后一条消息。逐个调用 `ReadSessionHistoryRoundsAsync` 时，请求次数随会话数增长；改用 `ReadSessionHistoryRoundsBatchAsync` 可以一次取齐。需要 `Madorin.AI.Runtime.Client` 0.1.148 或更高版本。
+
+```csharp
+var result = await client.ReadSessionHistoryRoundsBatchAsync(
+    new SessionHistoryRoundsBatchReadParameters([sessionA, sessionB, sessionC]));
+
+foreach (var item in result.Items)
+{
+    var last = item.Messages.LastOrDefault();
+    Console.WriteLine($"{item.SessionId}: {(last is null ? "（暂无消息）" : last.Role)}");
+}
+```
+
+使用时注意：
+
+- 一次最多 200 个会话，超出时先自行分批。
+- 只返回最新一轮，且只有文本内容；需要推理、工具调用或向更早翻页时用 `ReadSessionHistoryRoundsAsync`。
+- 结果很大时不需要处理。SDK 会请求分块传输；连接不支持分块的旧版 Runtime 时，SDK 在收到响应过大的错误后自动把请求对半拆分重试。
+- 已被删除或不存在的会话不会出现在 `Items` 中，也不会让整次调用失败，按 `SessionId` 从结果里取用即可。
+- 同一条消息有多个文本块时已合并为一个，块之间用空行分隔。
+- 一轮必须从用户消息开始。会话里还没有用户消息时，它的 `Messages` 为空数组。
+
+连接旧版 Runtime 时该方法会抛出 `NotSupportedException`。需要兼容旧版本时按下面的方式退回逐个读取：
+
+```csharp
+IReadOnlyDictionary<string, SessionHistoryMessage[]> latest;
+try
+{
+    var batch = await client.ReadSessionHistoryRoundsBatchAsync(
+        new SessionHistoryRoundsBatchReadParameters(sessionIds));
+    latest = batch.Items.ToDictionary(item => item.SessionId, item => item.Messages);
+}
+catch (NotSupportedException)
+{
+    var fallback = new Dictionary<string, SessionHistoryMessage[]>();
+    foreach (var id in sessionIds)
+    {
+        var onePage = await client.ReadSessionHistoryRoundsAsync(
+            new SessionHistoryRoundsReadParameters(id, RoundCount: 1));
+        fallback[id] = onePage.Messages;
+    }
+
+    latest = fallback;
+}
+```
+
+批量读取只减少请求次数，每个会话的读取成本不变，因此会话数量很多时耗时仍会随之增长。
 
 ## 工具集成
 
