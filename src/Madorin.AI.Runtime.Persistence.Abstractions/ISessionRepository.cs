@@ -120,6 +120,13 @@ public interface ISessionRepository
         string sessionId,
         CancellationToken ct = default);
 
+    /// <summary>Lists persisted Invocation snapshots for one Run ordered by StartedAt then InvocationId.</summary>
+    public Task<IReadOnlyList<RunInvocationSnapshotEntry>> ListRunInvocationSnapshotsAsync(
+        string runId,
+        long? cursor,
+        int pageSize,
+        CancellationToken ct = default);
+
     /// <summary>Lists lightweight message metadata by Session sequence cursor.</summary>
     public Task<IReadOnlyList<MessageIndexEntry>> ListMessageIndexAsync(
         string sessionId,

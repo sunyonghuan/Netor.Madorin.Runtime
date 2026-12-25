@@ -987,7 +987,7 @@ public sealed class RuntimeServer : IAsyncDisposable
                     ReverseRpc: supportsStage5 ? true : null,
                     ToolCatalog: supportsStage5 ? true : null,
                     ToolPermissions: supportsStage5 ? true : null,
-                    Skills: CreateSkillsCapabilities()) { HistoryResponseChunks = true },
+                    Skills: CreateSkillsCapabilities()) { HistoryResponseChunks = true, RunInvocationsList = true },
                 CreateNegotiatedLimits(supportsStage5),
                 EventPipeName,
                 _heartbeatIntervalSeconds);
@@ -1191,6 +1191,48 @@ public sealed class RuntimeServer : IAsyncDisposable
                     snapshot,
                     GetQueryableRunStatus(snapshot)),
                 RuntimeJsonContext.Default.RunQueryResult);
+            return new JsonRpcResponse("2.0", request.Id, result);
+        }
+
+        if (string.Equals(request.Method, MessageTypes.RunInvocationsList, StringComparison.Ordinal))
+        {
+            var parameters = request.Params is { } listParameters
+                ? JsonSerializer.Deserialize(
+                    listParameters,
+                    RuntimeJsonContext.Default.RunInvocationsListParameters)
+                : null;
+            if (parameters is null
+                || string.IsNullOrWhiteSpace(parameters.RunId)
+                || parameters.PageSize is <= 0 or > 500
+                || parameters.Cursor is < 0)
+            {
+                return Error(request.Id, -32602, "The run.invocations.list parameters are invalid.");
+            }
+
+            var run = await repository.GetRunSnapshotAsync(parameters.RunId, ct).ConfigureAwait(false);
+            if (run is null)
+            {
+                return Error(request.Id, -32004, $"Run '{parameters.RunId}' was not found.");
+            }
+
+            var entries = await repository.ListRunInvocationSnapshotsAsync(
+                parameters.RunId,
+                parameters.Cursor,
+                parameters.PageSize + 1,
+                ct).ConfigureAwait(false);
+            var hasMore = entries.Count > parameters.PageSize;
+            long? nextCursor = null;
+            if (hasMore)
+            {
+                nextCursor = entries[parameters.PageSize - 1].RowId;
+            }
+
+            var items = entries.Take(parameters.PageSize)
+                .Select(entry => CreateRunInvocationItem(entry, run))
+                .ToArray();
+            var result = JsonSerializer.SerializeToElement(
+                new RunInvocationsListResult(items, nextCursor, run.LastRunSequence ?? 0),
+                RuntimeJsonContext.Default.RunInvocationsListResult);
             return new JsonRpcResponse("2.0", request.Id, result);
         }
 
@@ -3531,6 +3573,28 @@ public sealed class RuntimeServer : IAsyncDisposable
             ? RunStatus.Persisting
             : snapshot.Status;
 
+        private static RunInvocationItem CreateRunInvocationItem(
+            RunInvocationSnapshotEntry entry,
+            RunSnapshot run)
+        {
+            var snapshot = entry.Snapshot;
+            // 快照在调用开始前写入且不再更新：有父调用即为子调用，有工作步骤即为工具步骤，否则为顶层。
+            // 终态不由快照承载，这里只能表达 started；调用结束由 invocation.completed/failed 事件给出。
+            var kind = snapshot?.ParentInvocationId is { } ? "child"
+                : snapshot?.WorkStepId is { } ? "tool"
+                : "primary";
+            var mode = run.Mode?.ToString().ToLowerInvariant() ?? "expert";
+
+            return new RunInvocationItem(
+                entry.RunId,
+                entry.SessionId,
+                entry.InvocationId,
+                snapshot?.ParentInvocationId,
+                kind,
+                mode,
+                "started",
+                entry.StartedAt);
+        }
     private static RunQueryResult? CreateRunQueryResult(
         RunSnapshot? snapshot,
         RunStatus? statusOverride = null) =>

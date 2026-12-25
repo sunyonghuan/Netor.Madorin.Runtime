@@ -1,10 +1,12 @@
 using System.Globalization;
+using System.Text.Json;
 using Madorin.AI.Runtime.Core;
 using Madorin.AI.Runtime.Entities;
 using Madorin.AI.Runtime.Persistence.Abstractions;
 using Microsoft.Data.Sqlite;
 
 using Madorin.AI.Runtime.Contracts;
+using Madorin.AI.Runtime.Contracts.Serialization;
 
 namespace Madorin.AI.Runtime.Persistence.Sqlite;
 
@@ -1954,6 +1956,60 @@ public sealed class SqliteSessionRepository : ISessionRepository
         command.Parameters.AddWithValue("$invocationId", invocationId);
         var value = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
         return value is string json ? json : null;
+    }
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<RunInvocationSnapshotEntry>> ListRunInvocationSnapshotsAsync(
+        string runId,
+        long? cursor,
+        int pageSize,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        if (cursor is { } value)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+        }
+
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pageSize);
+        await using var command = _connection.CreateCommand();
+        // rowid 作为稳定键集游标；排序与快照写入顺序一致，不依赖 started_at 字符串比较。
+        command.CommandText = """
+            SELECT rowid, invocation_id, run_id, session_id, snapshot_json, started_at
+            FROM invocation_snapshots
+            WHERE run_id = $runId
+              AND rowid > $cursor
+            ORDER BY rowid
+            LIMIT $pageSize;
+            """;
+        command.Parameters.AddWithValue("$runId", runId);
+        command.Parameters.AddWithValue("$cursor", cursor ?? 0);
+        command.Parameters.AddWithValue("$pageSize", pageSize);
+        var entries = new List<RunInvocationSnapshotEntry>();
+        await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            InvocationSnapshot? snapshot = null;
+            try
+            {
+                snapshot = JsonSerializer.Deserialize(
+                    reader.GetString(4),
+                    RuntimeJsonContext.Default.InvocationSnapshot);
+            }
+            catch (JsonException)
+            {
+                // 损坏的快照仍返回行信息，由调用方决定是否降级；不让一条坏记录中断整页。
+            }
+
+            entries.Add(new RunInvocationSnapshotEntry(
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                snapshot,
+                ParseTimestamp(reader.GetString(5)),
+                reader.GetInt64(0)));
+        }
+
+        return entries;
     }
     public async Task<IReadOnlyList<MessageIndexEntry>> ListMessageIndexAsync(
         string sessionId,

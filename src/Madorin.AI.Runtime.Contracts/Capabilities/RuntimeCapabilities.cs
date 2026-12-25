@@ -14,9 +14,12 @@ public sealed record RuntimeCapabilities(
     bool? ToolCatalog = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     bool? ToolPermissions = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     SkillsCapabilities? Skills = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? HistoryResponseChunks { get; init; }
+
+    /// <summary>为 true 时支持 run.invocations.list 控制面查询。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? RunInvocationsList { get; init; }
 }

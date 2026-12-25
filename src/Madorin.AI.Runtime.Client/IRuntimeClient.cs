@@ -59,6 +59,11 @@ public interface IRuntimeClient : IAsyncDisposable
         string runId,
         CancellationToken cancellationToken = default);
 
+    /// <summary>按 Run 分页列出已持久化的 Invocation 快照；需要 Runtime 能力 RunInvocationsList。</summary>
+    public ValueTask<RunInvocationsListResult> ListRunInvocationsAsync(
+        RunInvocationsListParameters parameters,
+        CancellationToken cancellationToken = default);
+
     public ValueTask<RuntimeStatusResult> GetRuntimeStatusAsync(
         CancellationToken cancellationToken = default);
 

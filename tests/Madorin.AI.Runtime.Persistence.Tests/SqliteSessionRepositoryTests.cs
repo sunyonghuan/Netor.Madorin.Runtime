@@ -966,6 +966,55 @@ public sealed class SqliteSessionRepositoryTests
         return (repository, runId);
     }
 
+    [TestMethod]
+    public async Task ListRunInvocationSnapshotsAsync_PaginatesByKeysetCursorAndIsolatesRuns()
+    {
+        await using var connection = await CreateDatabaseAsync(TestContext.CancellationToken);
+        var repository = new SqliteSessionRepository(connection);
+        var ct = TestContext.CancellationToken;
+        var sessionId = await repository.CreateSessionAsync(RuntimeMode.Expert, "inv-list-session", KeyRetention, ct);
+        var runA = await repository.CreateRunAsync(sessionId, "inv-list-run-a", KeyRetention, ct);
+        var runB = await repository.CreateRunAsync(sessionId, "inv-list-run-b", KeyRetention, ct);
+
+        static InvocationSnapshot Snapshot(string id, string? parent = null) =>
+            new(id, "agent", "provider", "model", "hash", null, null, "catalog", "v1", DateTimeOffset.UtcNow, ParentInvocationId: parent);
+
+        async Task SaveAsync(string run, string id, string? parent = null)
+        {
+            var snapshot = Snapshot(id, parent);
+            await repository.SaveInvocationSnapshotAsync(run, sessionId, snapshot,
+                System.Text.Json.JsonSerializer.Serialize(snapshot, Madorin.AI.Runtime.Contracts.Serialization.RuntimeJsonContext.Default.InvocationSnapshot), ct);
+        }
+
+        await SaveAsync(runA, "a-1");
+        await SaveAsync(runB, "b-1");
+        await SaveAsync(runA, "a-2", parent: "a-1");
+        await SaveAsync(runA, "a-3");
+
+        var first = await repository.ListRunInvocationSnapshotsAsync(runA, null, 2, ct);
+        Assert.HasCount(2, first);
+        Assert.AreEqual("a-1", first[0].InvocationId);
+        Assert.AreEqual("a-2", first[1].InvocationId);
+        Assert.IsNotNull(first[1].Snapshot);
+        Assert.AreEqual("a-1", first[1].Snapshot!.ParentInvocationId);
+        Assert.IsLessThan(first[1].RowId, first[0].RowId);
+
+        var second = await repository.ListRunInvocationSnapshotsAsync(runA, first[1].RowId, 2, ct);
+        Assert.HasCount(1, second);
+        Assert.AreEqual("a-3", second[0].InvocationId);
+
+        var third = await repository.ListRunInvocationSnapshotsAsync(runA, second[0].RowId, 2, ct);
+        Assert.IsEmpty(third);
+
+        // 只返回目标 Run 的快照，不受同会话其他 Run 影响。
+        var other = await repository.ListRunInvocationSnapshotsAsync(runB, null, 10, ct);
+        Assert.HasCount(1, other);
+        Assert.AreEqual("b-1", other[0].InvocationId);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.ListRunInvocationSnapshotsAsync(runA, -1, 1, ct));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.ListRunInvocationSnapshotsAsync(runA, null, 0, ct));
+    }
+
     private static async Task<SqliteConnection> CreateDatabaseAsync(CancellationToken ct)
     {
         var connection = new SqliteConnection("Data Source=:memory:");

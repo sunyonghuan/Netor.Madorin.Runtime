@@ -359,11 +359,36 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
 Set-ContractsPackageVersion -Version $NewVersion
 
 $RestorePackagesRoot = [System.IO.Path]::GetFullPath((Join-Path $SolutionDir 'obj/release-packages'))
-$RestorePackagesDir = [System.IO.Path]::GetFullPath((Join-Path $RestorePackagesRoot $NewVersion))
+# Restores share a single stable package folder, so every third-party package is
+# downloaded at most once. Per-version folders (obj/release-packages/<version>) forced
+# a full re-download of the whole dependency graph on every single publish (~6 GB).
+$RestorePackagesDir = [System.IO.Path]::GetFullPath((Join-Path $RestorePackagesRoot 'shared'))
 $ReleaseNuGetConfigFile = Join-Path $RestorePackagesDir 'NuGet.Config'
 $restoreRootPrefix = $RestorePackagesRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
 if (-not $RestorePackagesDir.StartsWith($restoreRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Restore packages directory escapes the expected root: $RestorePackagesDir"
+}
+
+function Resolve-DevGlobalPackagesFolder {
+    if (-not [string]::IsNullOrWhiteSpace($env:NUGET_PACKAGES)) {
+        return [System.IO.Path]::GetFullPath($env:NUGET_PACKAGES)
+    }
+
+    $line = & dotnet nuget locals global-packages --list 2>$null | Select-Object -First 1
+    if ($line -match 'global-packages:\s*(.+)$') {
+        return [System.IO.Path]::GetFullPath($Matches[1].Trim())
+    }
+
+    return $null
+}
+
+# The developer machine already holds most packages in its global packages folder.
+# Registering it as a NuGet fallback folder lets the release restore reuse those
+# packages instead of downloading them again.
+$FallbackPackagesDir = Resolve-DevGlobalPackagesFolder
+if ($null -ne $FallbackPackagesDir -and
+    $FallbackPackagesDir.TrimEnd('\') -ieq $RestorePackagesDir.TrimEnd('\')) {
+    $FallbackPackagesDir = $null
 }
 
 function Stop-DotNetBuildProcesses {
@@ -708,6 +733,12 @@ Clear-LocalReleasePackageCache
 [System.IO.Directory]::CreateDirectory($RestorePackagesDir) | Out-Null
 
 $escapedPackagesDir = [System.Security.SecurityElement]::Escape($PackagesDir)
+$fallbackPackageSection = ''
+if ($null -ne $FallbackPackagesDir) {
+    $escapedFallbackDir = [System.Security.SecurityElement]::Escape($FallbackPackagesDir)
+    $fallbackPackageSection = "  <fallbackPackageFolders>`n    <add key=`"dev-global-packages`" value=`"$escapedFallbackDir`" />`n  </fallbackPackageFolders>`n"
+    Write-Host "Fallback:  $FallbackPackagesDir (reused, not re-downloaded)" -ForegroundColor Cyan
+}
 $releaseNuGetConfig = @"
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -729,7 +760,7 @@ $releaseNuGetConfig = @"
       <package pattern="Madorin.AI.Runtime.*" />
     </packageSource>
   </packageSourceMapping>
-</configuration>
+$fallbackPackageSection</configuration>
 "@
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($ReleaseNuGetConfigFile, $releaseNuGetConfig, $utf8NoBom)

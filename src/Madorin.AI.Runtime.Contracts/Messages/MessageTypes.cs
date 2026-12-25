@@ -7,6 +7,7 @@ public static class MessageTypes
     public const string RunCancel = "run.cancel";
     public const string RunList = "run.list";
     public const string RunQuery = "run.query";
+    public const string RunInvocationsList = "run.invocations.list";
     public const string RuntimeStatus = "runtime.status";
     public const string RuntimeShutdown = "runtime.shutdown";
     public const string SessionGet = "session.get";

@@ -82,6 +82,51 @@ public sealed class Stage7OnlineControlContractTests
         Assert.IsNotNull(RuntimeJsonContext.Default.RunListItemArray);
     }
 
+    [TestMethod]
+    public void RunInvocationsList_SourceGeneratedJson_RoundTrip()
+    {
+        Assert.AreEqual("run.invocations.list", GetMessageType(nameof(MessageTypes.RunInvocationsList)));
+
+        var startedAt = new DateTimeOffset(2026, 12, 25, 12, 0, 0, TimeSpan.Zero);
+        var expected = new RunInvocationsListResult(
+        [
+            new RunInvocationItem("run-1", "session-1", "inv-1", null, "primary", "expert", "started", startedAt),
+            new RunInvocationItem("run-1", "session-1", "inv-2", "inv-1", "child", "expert", "started", startedAt)
+        ],
+        NextCursor: 7,
+        RunLastSequence: 42);
+
+        var json = JsonSerializer.Serialize(expected, RuntimeJsonContext.Default.RunInvocationsListResult);
+        var actual = JsonSerializer.Deserialize(json, RuntimeJsonContext.Default.RunInvocationsListResult);
+        Assert.IsNotNull(actual);
+        Assert.AreEqual(7, actual.NextCursor);
+        Assert.AreEqual(42, actual.RunLastSequence);
+        Assert.HasCount(2, actual.Items);
+        Assert.AreEqual("inv-2", actual.Items[1].InvocationId);
+        Assert.AreEqual("inv-1", actual.Items[1].ParentInvocationId);
+        Assert.AreEqual("child", actual.Items[1].Kind);
+        Assert.AreEqual("started", actual.Items[0].Status);
+        Assert.IsNull(actual.Items[0].ParentInvocationId);
+
+        var parameters = new RunInvocationsListParameters("run-1", Cursor: 3, PageSize: 50);
+        Assert.AreEqual(
+            parameters,
+            JsonSerializer.Deserialize(
+                JsonSerializer.Serialize(parameters, RuntimeJsonContext.Default.RunInvocationsListParameters),
+                RuntimeJsonContext.Default.RunInvocationsListParameters));
+    }
+
+    [TestMethod]
+    public void RuntimeCapabilities_RunInvocationsList_OmitsWhenNull()
+    {
+        var json = JsonSerializer.Serialize(new RuntimeCapabilities(), RuntimeJsonContext.Default.RuntimeCapabilities);
+        Assert.DoesNotContain("runInvocationsList", json, StringComparison.OrdinalIgnoreCase);
+
+        var withFlag = JsonSerializer.Serialize(
+            new RuntimeCapabilities() { RunInvocationsList = true },
+            RuntimeJsonContext.Default.RuntimeCapabilities);
+        StringAssert.Contains(withFlag, "\"runInvocationsList\":true");
+    }
     private static object? GetMessageType(string fieldName) =>
         typeof(MessageTypes).GetField(fieldName)?.GetRawConstantValue();
 }

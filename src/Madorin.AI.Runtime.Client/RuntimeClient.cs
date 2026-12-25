@@ -1107,6 +1107,31 @@ public sealed partial class RuntimeClient : IRuntimeClient
             ?? throw new InvalidDataException("The run.query response was empty.");
     }
 
+    /// <inheritdoc />
+    public async ValueTask<RunInvocationsListResult> ListRunInvocationsAsync(
+        RunInvocationsListParameters parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ThrowIfTerminalFailure();
+        if (State != RuntimeClientState.Connected || _controlChannel is null)
+        {
+            throw new InvalidOperationException("The Runtime client is not connected.");
+        }
+
+        var json = JsonSerializer.SerializeToElement(
+            parameters,
+            RuntimeJsonContext.Default.RunInvocationsListParameters);
+        var response = await SendControlRpcAsync(
+            MessageTypes.RunInvocationsList,
+            json,
+            cancellationToken).ConfigureAwait(false);
+        ThrowIfError(response);
+        var result = response.Result
+            ?? throw new InvalidDataException("The run.invocations.list response did not contain a result.");
+        return JsonSerializer.Deserialize(result, RuntimeJsonContext.Default.RunInvocationsListResult)
+            ?? throw new InvalidDataException("The run.invocations.list response was empty.");
+    }
     public async ValueTask<RuntimeStatusResult> GetRuntimeStatusAsync(
         CancellationToken cancellationToken = default) =>
         await SendControlRequestAsync(

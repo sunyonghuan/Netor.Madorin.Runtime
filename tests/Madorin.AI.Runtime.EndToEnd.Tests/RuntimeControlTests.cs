@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -1239,6 +1239,159 @@ public sealed class RuntimeControlTests
     }
 
 
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task RunInvocationsList_ReturnsSnapshotBeforeFirstDeltaAndPaginates()
+    {
+        var workspace = CreateTemporaryDirectory();
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var ct = shutdown.Token;
+        var adapter = new GatedDeltaProviderAdapter();
+        var options = new RuntimeServerOptions(workspace)
+        {
+            HandshakeSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
+            ProviderResolver = _ => adapter,
+            MemoryUserHome = Path.Combine(workspace, "home")
+        };
+        try
+        {
+            await using var server = await RuntimeServer.StartAsync(options, ct);
+            var serverTask = server.RunAsync(ct);
+            try
+            {
+                await using var client = new RuntimeClient(new RuntimeClientOptions(server.PipeName,
+                    Guid.NewGuid().ToString("N"), HandshakeSecret: options.HandshakeSecret));
+                await client.ConnectAsync(ct);
+                Assert.IsTrue(client.NegotiatedCapabilities?.RunInvocationsList);
+
+                var run = await client.StartNewSessionRunAsync(CreateRequest("inv-list", "inv-list-run", providerId: adapter.ProviderId), ct);
+                // Provider 已进入流式但尚未产出任何 delta：快照必须在 invocation.started 之前已可查。
+                await adapter.Started.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+                var first = await client.ListRunInvocationsAsync(new(run, PageSize: 1), ct);
+                Assert.HasCount(1, first.Items);
+                var item = first.Items[0];
+                Assert.AreEqual(run, item.RunId);
+                Assert.AreEqual("primary", item.Kind);
+                Assert.AreEqual("expert", item.Mode);
+                Assert.AreEqual("started", item.Status);
+                Assert.IsNotNull(item.StartedAt);
+
+                // 单次顶层调用只产生一个快照：PageSize=1 时已到末尾，不应再给出下一页游标。
+                Assert.IsNull(first.NextCursor);
+
+                adapter.Release.TrySetResult();
+                // 同一次事件读取里取 invocation.started 与运行终态；SDK 同一时刻只允许一个事件读取者。
+                InvocationStartedEvent? startedPayload = null;
+                await foreach (var envelope in client.ReadEventsAsync(0, ct))
+                {
+                    if (envelope.RunId != run)
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(envelope.MessageType, MessageTypes.InvocationStarted, StringComparison.Ordinal))
+                    {
+                        startedPayload = envelope.Payload.Deserialize(RuntimeJsonContext.Default.InvocationStartedEvent);
+                    }
+                    else if (string.Equals(envelope.MessageType, MessageTypes.RunCompleted, StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+                }
+
+                // 事件通道随后给出的 invocation.started 必须与控制面返回的 InvocationId 一致。
+                Assert.IsNotNull(startedPayload);
+                Assert.AreEqual(item.InvocationId, startedPayload.InvocationId);
+
+
+            }
+            finally
+            {
+                adapter.Release.TrySetResult();
+                shutdown.Cancel();
+                try { await serverTask; }
+                catch (OperationCanceledException) { }
+            }
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task RunInvocationsList_UnknownRun_ReturnsNotFoundAndInvalidParametersRejected()
+    {
+        var workspace = CreateTemporaryDirectory();
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var ct = shutdown.Token;
+        var options = new RuntimeServerOptions(workspace)
+        {
+            HandshakeSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
+            ProviderResolver = _ => new CompletingProviderAdapter(),
+            MemoryUserHome = Path.Combine(workspace, "home")
+        };
+        try
+        {
+            await using var server = await RuntimeServer.StartAsync(options, ct);
+            var serverTask = server.RunAsync(ct);
+            try
+            {
+                await using var client = new RuntimeClient(new RuntimeClientOptions(server.PipeName,
+                    Guid.NewGuid().ToString("N"), HandshakeSecret: options.HandshakeSecret));
+                await client.ConnectAsync(ct);
+
+                var missing = await client.ControlPeer.SendRequestAsync(MessageTypes.RunInvocationsList,
+                    JsonSerializer.SerializeToElement(new RunInvocationsListParameters("missing-run"), RuntimeJsonContext.Default.RunInvocationsListParameters), ct);
+                Assert.AreEqual(-32004, missing.Error?.Code);
+
+                var invalid = await client.ControlPeer.SendRequestAsync(MessageTypes.RunInvocationsList,
+                    JsonSerializer.SerializeToElement(new RunInvocationsListParameters("x", PageSize: 501), RuntimeJsonContext.Default.RunInvocationsListParameters), ct);
+                Assert.AreEqual(-32602, invalid.Error?.Code);
+            }
+            finally
+            {
+                shutdown.Cancel();
+                try { await serverTask; }
+                catch (OperationCanceledException) { }
+            }
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    /// <summary>进入流式后先停住，直到测试放行才产出 delta；用于证明快照早于首个增量可查。</summary>
+    private sealed class GatedDeltaProviderAdapter : IRuntimeProviderAdapter
+    {
+        public string ProviderId => "gated";
+
+        public ProviderCapabilities Capabilities { get; } = new(Streaming: true);
+
+        public IReadOnlyList<ProviderModel> Models { get; } =
+            [new("gated-model", "Gated Model", ContextWindow: 8192)];
+
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async IAsyncEnumerable<RuntimeProviderEvent> CompleteStreamingAsync(
+            RuntimeProviderRequest request,
+            [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            Started.TrySetResult();
+            await Release.Task.WaitAsync(ct);
+            yield return new TextDeltaProviderEvent(request.InvocationId, "released");
+            yield return new InvocationCompletedProviderEvent(request.InvocationId, "stop");
+        }
+
+        public Task ValidateCapabilitiesAsync(ContentBlock[] input, CancellationToken ct = default) => Task.CompletedTask;
+    }
     private static NewSessionRunRequest CreateRequest(
         string sessionIdempotencyKey,
         string runIdempotencyKey,
